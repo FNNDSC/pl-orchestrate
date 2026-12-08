@@ -1,0 +1,165 @@
+
+import pytest
+
+from orchestrate.app import (EXIT_JOBS_FAILED, EXIT_OK, EXIT_SETUP_FAILED, parser,
+                             parse_static_overrides, run_plugin, summary_message)
+from orchestrate.errors import PermanentError
+from orchestrate.runner import RunSummary
+from orchestrate.state import JobRecord, JobStatus, load_records
+
+from .fakes import FakeCube, errored, done
+
+
+def opts(**kw):
+    args = ["--pipelineName", "good-pipeline", "--CUBEtoken", "t", "--pluginInstanceID", "1",
+            "--pollInterval", "0", "--retryBackoff", "0", "--maxThreads", "1"]
+    for k, v in kw.items():
+        args += [f"--{k}"] + ([] if v is True else [str(v)])
+    return parser.parse_args(args)
+
+
+@pytest.fixture
+def dirs(tmp_path):
+    inp, out = tmp_path / "in", tmp_path / "out"
+    inp.mkdir()
+    out.mkdir()
+    (inp / "jobs.csv").write_text("id,PACS-query.PACSdirective\nSECRET-ID-1,a\nSECRET-ID-2,b\n")
+    return inp, out
+
+
+def test_end_to_end_success_writes_manifest_results_and_input_copy(dirs):
+    inp, out = dirs
+    cube = FakeCube()
+    assert run_plugin(opts(), inp, out, client=cube, sleep=lambda s: None) == EXIT_OK
+    assert (out / "jobs.csv").exists()                       # carried forward for child runs
+    assert len(load_records(out / "_orchestrate" / "run_state.json")) == 2
+    assert (out / "_orchestrate" / "results.csv").read_text().count("SUCCEEDED") == 2
+
+
+def test_failed_job_gives_nonzero_exit_but_still_writes_everything(dirs):
+    inp, out = dirs
+    cube = FakeCube(workflow_script=[[errored()], [done()]])
+    code = run_plugin(opts(maxWorkflowRetries=0), inp, out, client=cube, sleep=lambda s: None)
+    assert code == EXIT_JOBS_FAILED
+    text = (out / "_orchestrate" / "results.csv").read_text()
+    assert "FAILED" in text and "SUCCEEDED" in text
+
+
+def test_rerun_as_child_node_retries_only_what_failed(dirs, tmp_path):
+    inp, out = dirs
+    cube = FakeCube(workflow_script=[[errored()], [done()]])
+    assert run_plugin(opts(maxWorkflowRetries=0), inp, out, client=cube,
+                      sleep=lambda s: None) == EXIT_JOBS_FAILED
+    posts_after_first = cube.posts
+    out2 = tmp_path / "out2"
+    out2.mkdir()
+    # the child's input is the parent's output: it holds the CSV copy and the manifest
+    assert run_plugin(opts(), out, out2, client=cube, sleep=lambda s: None) == EXIT_OK
+    assert cube.posts == posts_after_first + 1               # only the failed row reran
+    text = (out2 / "_orchestrate" / "results.csv").read_text()
+    assert "CACHED" in text and "SUCCEEDED" in text
+
+
+def test_force_rerun_ignores_the_manifest(dirs, tmp_path):
+    inp, out = dirs
+    cube = FakeCube()
+    run_plugin(opts(), inp, out, client=cube, sleep=lambda s: None)
+    out2 = tmp_path / "out2"
+    out2.mkdir()
+    run_plugin(opts(forceRerun=True), out, out2, client=cube, sleep=lambda s: None)
+    assert cube.posts == 4
+
+
+@pytest.mark.parametrize("kw", [{"pipelineName": "nope"}, {"pipelineParams": "{not json"}])
+def test_setup_errors_exit_2_before_anything_is_submitted(dirs, kw):
+    inp, out = dirs
+    cube = FakeCube()
+    a = opts()
+    for k, v in kw.items():
+        setattr(a, k, v)
+    assert run_plugin(a, inp, out, client=cube, sleep=lambda s: None) == EXIT_SETUP_FAILED
+    assert cube.posts == 0
+
+
+def test_missing_input_files_and_missing_token_are_setup_errors(dirs, monkeypatch):
+    inp, out = dirs
+    (inp / "jobs.csv").unlink()
+    assert run_plugin(opts(), inp, out, client=FakeCube(), sleep=lambda s: None) == EXIT_SETUP_FAILED
+    monkeypatch.delenv("CHRIS_USER_TOKEN", raising=False)
+    a = opts()
+    a.CUBEtoken = ""
+    assert run_plugin(a, inp, out, client=FakeCube(), sleep=lambda s: None) == EXIT_SETUP_FAILED
+
+
+def test_notification_email_contains_no_row_contents():
+    recs = [JobRecord(key="abc", index=3, label="id=SECRET-ID-1", status=JobStatus.FAILED,
+                      error_class="FAILED", message="node 9 (PACS-retrieve) SECRET-ID-1")]
+    body = summary_message(RunSummary(recs))
+    assert "SECRET" not in body and "job 3 [abc] FAILED FAILED" in body
+
+
+def test_static_overrides_validation():
+    assert parse_static_overrides("") == {}
+    assert parse_static_overrides('{"a": {"b": 1}}') == {"a": {"b": 1}}
+    for bad in ["[1]", '{"a": 1}', "nope"]:
+        with pytest.raises(PermanentError):
+            parse_static_overrides(bad)
+
+
+# ---------------------------------------------------------------- out-of-memory recovery
+from .fakes import oom_node  # noqa: E402
+
+
+def oom_cube(*node_memories):
+    cube = FakeCube(workflow_script=[[errored()]] * len(node_memories) + [[done()]])
+    cube.failure_script = [[oom_node(m)] for m in node_memories]
+    return cube
+
+
+def first_posted_memory(cube, wid):
+    return {n["title"]: n.get("memory_limit") for n in cube.workflows[wid]["nodes_info"]}
+
+
+def test_end_to_end_oom_is_diagnosed_raised_and_rerun(dirs):
+    inp, out = dirs
+    cube = oom_cube(3072)
+    assert run_plugin(opts(pipelineMemory='{"verify-registration": "3Gi"}', maxThreads=1),
+                      inp, out, client=cube, sleep=lambda s: None) == EXIT_OK
+    assert first_posted_memory(cube, 101)["verify-registration"] == 3072   # dedicated up front
+    assert first_posted_memory(cube, 102)["verify-registration"] == 4608   # raised after the OOM
+    results = (out / "_orchestrate" / "results.csv").read_text()
+    assert results.count("SUCCEEDED") == 2 and "4608" in results
+
+
+def test_memory_options_reach_the_runner(dirs):
+    inp, out = dirs
+    cube = oom_cube(2048)
+    run_plugin(opts(memoryFactor=3.0, maxMemoryMi=5000),
+               inp, out, client=cube, sleep=lambda s: None)
+    assert first_posted_memory(cube, 102)["verify-registration"] == 5000   # 6144 capped at 5000
+
+
+def test_a_failed_row_remembers_its_memory_for_the_next_run(dirs, tmp_path):
+    inp, out = dirs
+    cube = oom_cube(2048, 3072)           # row 0 needs two raises; with one allowed it fails
+    code = run_plugin(opts(maxMemoryRetries=1, maxThreads=1),
+                      inp, out, client=cube, sleep=lambda s: None)
+    assert code == EXIT_JOBS_FAILED
+    assert "OUT_OF_MEMORY" in (out / "_orchestrate" / "results.csv").read_text()
+    posts_before = set(cube.workflows)
+    out2 = tmp_path / "out2"
+    out2.mkdir()
+    assert run_plugin(opts(maxThreads=1), out, out2, client=cube,
+                      sleep=lambda s: None) == EXIT_OK
+    new = sorted(set(cube.workflows) - posts_before)
+    assert first_posted_memory(cube, new[0])["verify-registration"] == 4608   # above the failure
+
+
+@pytest.mark.parametrize("raw", ['{"no-such-node": "4Gi"}', '{"verify-registration": "lots"}',
+                                 "[1]", "{broken"])
+def test_bad_pipeline_memory_is_a_setup_error(dirs, raw):
+    inp, out = dirs
+    cube = FakeCube()
+    assert run_plugin(opts(pipelineMemory=raw), inp, out, client=cube,
+                      sleep=lambda s: None) == EXIT_SETUP_FAILED
+    assert cube.posts == 0
