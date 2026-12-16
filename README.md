@@ -1,160 +1,475 @@
 # pl-orchestrate
 
-A _ChRIS_ `ds` plugin that runs a CUBE pipeline once per CSV row and then **monitors** each
-workflow, **classifies** failures, **recovers** from them, and **caches** what already
-succeeded. It is a generalised, hardened take on the orchestration half of
-[pl-dyanon](https://github.com/FNNDSC/pl-dyanon).
+[![MIT License](https://img.shields.io/github/license/FNNDSC/pl-orchestrate)](LICENSE)
 
-> Status: scaffold. Unit tests, a fake-CUBE end-to-end test and a CLI smoke test pass, but it
-> has **not been run against a real CUBE** (see [Assumptions to verify](#assumptions-to-verify)).
+A [_ChRIS_](https://chrisproject.org) `ds` plugin that runs a CUBE pipeline **once per row of a CSV**, then
+**monitors** every workflow, **retries** what fails, **raises memory** for nodes that ran out of it, **caches**
+what already succeeded, and **notifies** you when it is done.
+
+It is a hardened take on the orchestration half of [pl-dyanon](https://github.com/FNNDSC/pl-dyanon), and it
+reads the same CSV layout as the
+[bulk query/retrieve tutorial](https://chrisproject.org/docs/tutorials/bulk_query_retrieve).
+
+> **Status:** unit tests, a fake-CUBE end-to-end test and a CLI smoke test pass. The plugin has **not yet been run
+> against a real CUBE**.
+
+## Contents
+
+- [What it does](#what-it-does)
+- [Quick start](#quick-start)
+- [Running it](#running-it) (ChRIS, Docker, Python)
+- [Input CSV](#input-csv)
+- [Options](#options)
+- [Examples](#examples)
+- [Output](#output)
+- [Re-running and the cache](#re-running-and-the-cache)
+- [Failures and recovery](#failures-and-recovery)
+- [Notifications](#notifications)
+- [Developing](#developing)
+- [Building and registering in CUBE](#building-and-registering-in-cube)
+- [Troubleshooting](#troubleshooting)
 
 ## What it does
 
 | | |
 |---|---|
-| **Run** | One workflow per CSV row, `--maxThreads` monitored in parallel. |
-| **Monitor** | Synchronous poll loop per workflow (`--pollInterval`, `--timeoutMinutes`). Detects failed/cancelled nodes, deleted nodes and timeouts. |
-| **Catch** | Typed errors: `TransientError` (timeouts, 5xx, 429) vs `PermanentError` (401/403, unknown pipeline, bad CSV). Failed workflows are diagnosed down to the failing node and its error code. A bad row fails that row, never the run. |
-| **Recover** | Transient scheduling failures are retried with exponential backoff + jitter **idempotently** (see below). A workflow that ran and failed is resubmitted `--maxWorkflowRetries` times. Timed-out jobs are reported, never resubmitted. |
-| **Cache** | Pipeline definition fetched once per run. Successful rows are recorded in `run_state.json`; a re-run skips them if their workflow still exists and is fully finished. |
-| **Out of memory** | When a workflow fails, `pl-orchestrate` itself reads the failed nodes and works out *why*. If a node was killed for memory, only that node's `memory_limit` is raised (x1.5, at least +512Mi, capped at the plugin maximum) and the workflow is resubmitted automatically. The memory a row needed is remembered, so a re-run starts there. |
+| **Run** | One workflow per CSV row; up to `--maxThreads` are monitored in parallel. |
+| **Monitor** | Each workflow is polled (`--pollInterval`) until it finishes, fails, loses nodes or exceeds `--timeoutMinutes`. |
+| **Catch** | Errors are typed: *transient* (timeouts, 5xx, 429) or *permanent* (401/403, unknown pipeline, bad CSV). A bad row fails that row, never the whole run. |
+| **Retry** | A scheduling request that times out is retried with backoff **without ever creating a duplicate workflow**. A workflow that ran and failed is resubmitted `--maxWorkflowRetries` times. A job that is merely slow is reported as timed out, never resubmitted. |
+| **Fix memory** | A failed workflow is diagnosed. If a node was killed for lack of memory, only that node's memory is raised and the workflow is run again automatically. |
+| **Cache** | Successful rows are recorded in a manifest. A re-run skips them while their workflow still exists and is complete. |
+| **Notify** | Optional email summary when the run ends. Row contents (patient identifiers, paths) are never emailed. |
 
-The node exits non-zero if any row did not succeed, so it shows red in ChRIS.
+### How a row travels
 
-### Idempotent submission
+```
+CSV row ─► already succeeded? ─yes─► CACHED
+              │ no
+              ▼
+        submit workflow ─► watch it ─► SUCCEEDED
+              ▲                │
+              │                ├─► still running at the time limit ─► TIMED_OUT (reported, not resubmitted)
+              │                │
+              │                └─► failed ─► diagnose the failed node
+              │                                 ├─ out of memory ─► raise that node's memory ─┐
+              └──── retries left? back off ◄────┴─ any other cause                            │
+                                                                                              │
+              └─────────────────────────────── resubmit at once ◄───────────────────────────┘
+```
 
-Scheduling is a POST. When it times out, the workflow may already exist. Before the first POST
-the submitter snapshots the existing workflows for `(pipeline, anchor)`; after a transient
-failure it lists again and **adopts** anything new instead of POSTing a second time. If it
-cannot tell (the listing also fails) it stops rather than risk a duplicate. This requires that
-POSTs from this plugin are serialised, which they are (monitoring stays parallel).
+## Quick start
 
-## Usage
+1. Put your CSV in a ChRIS feed (for example with `pl-dircopy`).
+2. Add **pl-orchestrate** as a child of that node and set at least `--pipelineName`.
+3. Run it. When it finishes, open `_orchestrate/results.csv` in the new node's output.
+
+The same thing from a terminal:
 
 ```shell
-orchestrate --CUBEurl http://cube/api/v1/ --pipelineName "My pipeline" \
-    --pipelineParams '{"PACS-query": {"src_ip": "10.0.0.5"}}' \
-    --recipients me@example.org --SMTPServer smtp.example.org \
+orchestrate --CUBEurl http://localhost:8000/api/v1/ \
+            --CUBEtoken "$TOKEN" --pluginInstanceID 12 \
+            --pipelineName "My pipeline" \
+            incoming/ outgoing/
+```
+
+## Running it
+
+### In ChRIS (the normal way)
+
+1. Make sure the plugin is registered in your CUBE ([how](#building-and-registering-in-cube)).
+2. In the ChRIS UI, create or open a feed whose root node contains your input CSV.
+3. Choose **+ Add a Child Node** on that node and pick `pl-orchestrate`.
+4. Fill in the parameters (see [Options](#options)) and run.
+
+ChRIS supplies the CUBE token and the id of the node you attached to (`$CHRIS_USER_TOKEN`,
+`$CHRIS_PREV_PLG_INST_ID`). The workflows are created as children of that node. You only need to pass
+`--CUBEurl` and `--pipelineName`, plus whatever your CSV needs.
+
+### With Docker
+
+```shell
+docker run --rm \
+    -v "$PWD/incoming:/incoming:ro" -v "$PWD/outgoing:/outgoing" \
+    docker.io/fnndsc/pl-orchestrate:0.1.0 \
+    orchestrate --CUBEurl http://cube.example.org:8000/api/v1/ \
+                --CUBEtoken "$TOKEN" --pluginInstanceID 12 \
+                --pipelineName "My pipeline" \
+                /incoming /outgoing
+```
+
+The container must be able to reach CUBE over the network. `localhost` inside a container is the container
+itself; use the host's address (for example `--network host` on Linux) to reach a CUBE running on your machine.
+
+### With Python
+
+```shell
+python3 -m venv venv && . venv/bin/activate
+pip install .                         # or: pip install -e ".[dev]" to develop
+orchestrate --help
+orchestrate --CUBEurl ... --pipelineName "My pipeline" incoming/ outgoing/
+```
+
+Developed and tested on Python 3.12, which is what the image uses.
+
+### Getting a token and a node id
+
+The plugin needs a CUBE token and the id of an existing plugin instance to attach the workflows to.
+
+```shell
+# token
+curl -s -H 'Content-Type: application/json' \
+     -d '{"username": "<user>", "password": "<password>"}' \
+     http://localhost:8000/api/v1/auth-token/
+# -> {"token": "..."}
+```
+
+The node id is the `id` of an existing plugin instance, for example one listed at
+`/api/v1/plugins/instances/`. Inside ChRIS both are supplied for you.
+
+For local development, a throwaway CUBE can be started with the scripts in
+[ChRIS_ultron_backEnd](https://github.com/FNNDSC/ChRIS_ultron_backEnd).
+
+## Input CSV
+
+The file is read as UTF-8 and may be separated by **commas, tabs or semicolons** (the delimiter is detected from
+the header line). The first row is the header. Each following row becomes one workflow. Rows that are
+identical stay separate workflows.
+
+Every `*.csv` under the input directory is read (`--pattern`, default `**/*.csv`, so sub-folders count), except
+the plugin's own `_orchestrate/` folder. If you get more workflows than rows, look for other CSV files in the
+input, or narrow it: `--pattern input.csv`.
+
+### The bulk query/retrieve CSV
+
+A CSV laid out as in the tutorial needs no renaming. Three options say where its values go. Columns that none of
+them mentions (such as `Folder name`) do not change the pipeline. They identify the row: they are part of the cache
+key, and the first three appear as the row's label in `results.csv`. A cell containing commas or quotes must be
+quoted, with quotes doubled (`""`).
+
+```csv
+Folder name,Search_PatientID,Search_StudyDate,Search_Modality,Dicom path,Dicom anonymized path,Nifti path,status
+sub-MAP-CGYP-ses06,PATIENT_001,20261216,OT,/neuro/dicom/sub-MAP-CGYP-ses06,/neuro/anon/sub-MAP-CGYP-ses06,/neuro/nifti/sub-MAP-CGYP-ses06,
+sub-MAP-N1AU-ses74,PATIENT_002,20261216,OT,/neuro/dicom/sub-MAP-N1AU-ses74,/neuro/anon/sub-MAP-N1AU-ses74,/neuro/nifti/sub-MAP-N1AU-ses74,
+```
+
+```shell
+orchestrate --pipelineName "<pipeline run once per row>" \
+    --searchParam 'PACS-query.PACSdirective' \
+    --columnMap '{"Dicom path": "PACS-retrieve.dicomPath", "Nifti path": "Convert.outputPath"}' \
+    --skipColumn status \
     incoming/ outgoing/
 ```
 
-`CUBEtoken` and `pluginInstanceID` default to `$CHRIS_USER_TOKEN` and `$CHRIS_PREV_PLG_INST_ID`,
-which ChRIS sets for you.
+| Option | What it does for each row |
+|---|---|
+| `--searchParam` | Folds every `Search_<tag>` column into one JSON object and sets it as the named node parameter. `Search_PatientID=PATIENT_001`, `Search_StudyDate=20261216` become `{"PatientID": "PATIENT_001", "StudyDate": "20261216"}`. Blank cells are left out, so they do not filter on that tag. Values such as `*sag t1*` are passed through untouched. A row whose `Search_` cells are **all** blank is refused, since it would query without any filter. |
+| `--columnMap` | Sends columns whose header cannot carry a target, such as `Dicom path`, to a `<node title>.<parameter>`. |
+| `--skipColumn` | Skips every row that has anything in this column. The tutorial uses `status`: put any character there to skip a row, clear it to include the row again. |
 
-### Input CSV
+`PACS-query.PACSdirective`, `PACS-retrieve.dicomPath` and `Convert.outputPath` in these examples must be replaced
+with your pipeline's real node titles and parameter names. If a name is wrong, the run stops in setup and lists
+the valid ones. Date values follow the tutorial: `YYYYMMDD`, and `*pattern*` only for study and series
+descriptions.
 
-A column named **`<piping title>.<parameter>`** overrides that parameter of that pipeline node
-for the row; blank cells keep the pipeline default. Columns without a dot are carried as the
-row's identity (cache key, results table) and do not change the pipeline. Titles and parameter
-names must match exactly; a typo is a setup error, not a silent no-op.
+The three path columns must be **world-writable** folders under `/neuro`, or the pipeline will not be able to
+push data there.
 
-```csv
-patient,PACS-query.PACSdirective,PACS-retrieve.inputJSONfile
-p1,"{""PatientID"": ""021345""}",search_results.json
+### Settings shared by every row
+
+`--pipelineParams` sets a parameter for all rows. A value taken from the CSV through `--searchParam` or `--columnMap` wins for its row.
+
+```shell
+--pipelineParams '{"PACS-query": {"PACSname": "PACSDCM"}, "PACS-retrieve": {"PFDCMurl": "http://pfdcm:4005"}}'
 ```
 
-Input must be UTF-8. Stray characters or ragged rows are reported with the line number.
+## Options
 
-### Re-running after failures
+Every option has a default except `--pipelineName`. Run `orchestrate --help` for the same list.
 
-Add `orchestrate` again **as a child of the previous orchestrate node** with the same
-arguments. The child receives the parent's output: the CSV (copied forward) and the manifest.
-Rows that succeeded are `CACHED`; only the rest run. `--forceRerun` ignores the manifest.
+### Input and mapping
+
+| Option | Default | Details |
+|---|---|---|
+| `--pattern` | `**/*.csv` | Glob of CSV files in the input directory. |
+| `--searchParam` | none | `<node title>.<parameter>` that receives each row's `Search_<tag>` columns as one JSON object. |
+| `--columnMap` | none | JSON object `{"<column>": "<node title>.<parameter>"}`. |
+| `--skipColumn` | none | Skip rows with any value in this column, such as `status`. |
+| `--pipelineParams` | none | JSON `{"<node title>": {"<parameter>": value}}` applied to every row. |
+
+### CUBE and the pipeline
+
+| Option | Default | Details |
+|---|---|---|
+| `--pipelineName` | **required** | Name of the pipeline to run per row. It must exist in CUBE. |
+| `--CUBEurl` | `http://localhost:8000/api/v1/` | CUBE address, including the API version. |
+| `--CUBEtoken` | `$CHRIS_USER_TOKEN` | CUBE token. |
+| `--pluginInstanceID` | `$CHRIS_PREV_PLG_INST_ID` | The plugin instance the workflows are attached to. |
+
+### Running and monitoring
+
+| Option | Default | Details |
+|---|---|---|
+| `--maxThreads` | `4` | Workflows monitored in parallel. Scheduling itself is serialised, which is what keeps retries from duplicating workflows. |
+| `--pollInterval` | `20` | Seconds between checks of a workflow. |
+| `--timeoutMinutes` | `360` | How long to wait for one job. A job still running then is marked `TIMED_OUT` and is **not** resubmitted. |
+| `--failFast` | off | Stop starting new rows after the first failure. Rows not started are `NOT_RUN`. |
+
+### Retrying
+
+| Option | Default | Details |
+|---|---|---|
+| `--maxRetries` | `4` | Attempts to schedule one workflow when the request fails transiently (timeout, 5xx, 429). |
+| `--retryBackoff` | `2.0` | Base wait in seconds; it grows with each attempt, with jitter. |
+| `--maxWorkflowRetries` | `1` | Times to resubmit a workflow that ran and failed for a reason other than memory. |
+
+### Memory
+
+| Option | Default | Details |
+|---|---|---|
+| `--pipelineMemory` | none | JSON `{"<node title>": "3Gi"}`: memory to give those nodes from the first attempt. Accepts MiB numbers, `512Mi`, `2Gi`. It must not exceed the plugin's maximum, or CUBE rejects the workflow. |
+| `--maxMemoryRetries` | `2` | Times to raise a node's memory after an out-of-memory failure. Counted separately from `--maxWorkflowRetries`. |
+| `--memoryFactor` | `1.5` | Multiplier per raise. |
+| `--memoryStepMi` | `512` | Least MiB added per raise. A raise is the larger of factor and step, rounded up to 256 MiB. |
+| `--maxMemoryMi` | `0` | Your own ceiling in MiB. `0` means only the plugin's own maximum applies. |
+
+### Cache
+
+| Option | Default | Details |
+|---|---|---|
+| `--forceRerun` | off | Ignore the manifest and run every row again. |
+
+### Notifications
+
+| Option | Default | Details |
+|---|---|---|
+| `--recipients` | none | Comma-separated email addresses. |
+| `--SMTPServer` | none | SMTP server used to send them. Both options are needed for email. |
+
+### Other
+
+| Option | Details |
+|---|---|
+| `-V`, `--version` | Print the version. |
+| `-h`, `--help` | Print the options. |
+
+## Examples
+
+**Smallest run.** Every row uses the pipeline's defaults:
+```shell
+orchestrate --pipelineName "My pipeline" incoming/ outgoing/
+```
+
+**More parallelism and an email at the end:**
+```shell
+orchestrate --pipelineName "My pipeline" --maxThreads 8 \
+            --recipients me@example.org --SMTPServer smtp.example.org \
+            incoming/ outgoing/
+```
+
+**The tutorial CSV, with memory set up front for a heavy node:**
+```shell
+orchestrate --pipelineName "<pipeline>" \
+            --searchParam 'PACS-query.PACSdirective' --skipColumn status \
+            --columnMap '{"Dicom path": "PACS-retrieve.dicomPath"}' \
+            --pipelineMemory '{"verify-registration": "4Gi"}' \
+            incoming/ outgoing/
+```
+
+**Be patient with slow jobs, and give memory trouble more room:**
+```shell
+orchestrate --pipelineName "<pipeline>" --timeoutMinutes 720 --pollInterval 60 \
+            --maxMemoryRetries 4 --memoryFactor 2 --maxMemoryMi 32768 \
+            incoming/ outgoing/
+```
+
+**Stop on the first failure, with no retries, while debugging a new pipeline:**
+```shell
+orchestrate --pipelineName "<pipeline>" --failFast --maxWorkflowRetries 0 --maxMemoryRetries 0 \
+            incoming/ outgoing/
+```
+
+**Run everything again, ignoring what already succeeded:**
+```shell
+orchestrate --pipelineName "<pipeline>" --forceRerun incoming/ outgoing/
+```
 
 ## Output
 
-Everything is written to `<output>/_orchestrate/`:
+Everything is written to `<output>/_orchestrate/`. The input CSV is also copied to the output, so that a follow-up
+run can find it.
 
 | File | Content |
 |---|---|
-| `run_state.json` | Manifest used as the cache; atomic writes, safe to read while running. |
-| `results.csv` | One line per row: status, workflow id, leaf node id, attempts, error class, message. |
-| `terminal.log` | Full log. |
+| `results.csv` | One line per row: `index`, `key`, `label`, `status`, `workflow_id`, `leaf_node_id`, `attempts`, `error_class`, `message`, `memory_mi`, `updated_at`. |
+| `run_state.json` | The manifest used as the cache. Written atomically, so it is safe to read while the run is going. |
+| `terminal.log` | The full log. |
 
-Statuses: `SUCCEEDED`, `CACHED`, `FAILED`, `TIMED_OUT`, `NOT_RUN` (`--failFast`).
-Exit codes: `0` all ok, `1` some rows not ok, `2` setup problem (bad token, CSV, pipeline name).
+**Row statuses**
 
-Notification emails contain only counts, job index, key and error class. **Row contents are
-never emailed**; details stay in `results.csv` inside CUBE.
+| Status | Meaning |
+|---|---|
+| `SUCCEEDED` | The workflow finished with every node successful. |
+| `CACHED` | An earlier run already succeeded and its workflow still exists; nothing was submitted. |
+| `FAILED` | Could not be scheduled, or ran and failed after all retries. `error_class` says why (for example `OUT_OF_MEMORY`, `INFRASTRUCTURE`, `APPLICATION_ERROR`) and `message` gives details without log text. |
+| `TIMED_OUT` | Still running when the time limit was reached. It is left running in CUBE and not resubmitted. |
+| `NOT_RUN` | Never started because of `--failFast`. |
 
-## Registering the plugin in CUBE
+**Exit codes**
+
+| Code | Meaning |
+|---|---|
+| `0` | Every row succeeded or was cached. |
+| `1` | At least one row did not succeed. The node shows as failed in ChRIS. |
+| `2` | Setup failed: bad token, bad CSV, unknown pipeline, or a wrong node title or parameter. Nothing was submitted. |
+
+`memory_mi` in `results.csv` shows the memory a row's nodes were raised to, per node title.
+
+## Re-running and the cache
+
+Containers are short-lived, so the manifest lives in the plugin's output. To resume after a partial failure:
+
+1. Add `pl-orchestrate` again **as a child of the previous orchestrate node**, with the same options.
+2. The child receives the parent's output: the CSV and the manifest.
+3. Rows that already succeeded are `CACHED`. Only the others run.
+
+A row counts as the same row when the pipeline name, the shared settings and **every cell of the row** are
+unchanged. Edit any cell and that row runs again. A cached row is trusted only while its workflow still exists and
+is fully finished. If someone deleted it in CUBE, it runs again.
+
+The memory a row needed is kept in the manifest, so a re-run starts from it instead of failing at the old size
+again. `--forceRerun` ignores the manifest.
+
+## Failures and recovery
+
+**Scheduling fails (timeout, 5xx, 429).** The request is retried with backoff up to `--maxRetries` times. A
+timed-out request may have succeeded, so before sending it again the plugin looks for workflows that appeared in
+the meantime and uses them instead of creating a second one. If it cannot tell, it stops for that row rather than
+risk a duplicate.
+
+**A workflow ran and failed.** The failed nodes are read to find out why:
+
+| Cause | What happens |
+|---|---|
+| **Out of memory** | The failing node's memory is raised and the workflow is submitted again straight away, up to `--maxMemoryRetries` times. |
+| Timeout, infrastructure problem, application error, or unknown | Memory is never changed. The workflow is retried after a backoff, up to `--maxWorkflowRetries` times. |
+
+Memory is recognised from the signal the runtime leaves in the job's logs (`OOMKilled` on Kubernetes and Docker,
+exit code 137 on Swarm, `MemoryError`, `bad_alloc`, "cannot allocate memory"). Cancelled nodes are what CUBE does
+to the children of a failed node, so they are never treated as the cause.
+
+A raise is the larger of `--memoryFactor` times the current memory and `--memoryStepMi` more, rounded up to
+256 MiB, and capped by `--maxMemoryMi` and by the plugin's own maximum. If the node is already at the maximum, or
+the retries are used up, the row fails as `OUT_OF_MEMORY` and the message says which. Only the kind of evidence is
+recorded, never a log line, because the logs of an imaging job can contain patient data.
+
+**A job is slow.** It is reported as `TIMED_OUT` and left alone. Waiting is the only safe choice; resubmitting
+could run the same analysis twice.
+
+## Notifications
+
+With `--recipients` and `--SMTPServer`, an email is sent through the `pl-notification` plugin when the run ends,
+with the counts and the rows that did not succeed (index, key and error class). It never contains row contents,
+paths or log text. Details are in `results.csv`, inside CUBE. Progress is also printed to the console and the log
+file whatever you choose.
+
+## Developing
 
 ```shell
-docker build -t docker.io/fnndsc/pl-orchestrate:0.1.0 .
-docker push docker.io/fnndsc/pl-orchestrate:0.1.0        # CUBE's compute environment must be able to pull it
-docker run --rm docker.io/fnndsc/pl-orchestrate:0.1.0 chris_plugin_info \
-    --dock-image docker.io/fnndsc/pl-orchestrate:0.1.0 orchestrate > pl-orchestrate.json
+git clone https://github.com/FNNDSC/pl-orchestrate
+cd pl-orchestrate
+python3 -m venv venv && . venv/bin/activate
+pip install -r requirements.txt
+pip install -e ".[dev]"
+pytest
 ```
 
-Then register `pl-orchestrate.json` with your CUBE (admin site, or `chrs`/`chrisomatic`) and name the
-compute environment. Use the full registry name in `--dock-image`. The package has exactly one
-`@chris_plugin` entry point; a second one makes `chris_plugin_info` fail with "singleton already registered".
-
-## Layout
+**Layout**
 
 ```
 orchestrate/
-  cli.py            chris_plugin entry point (only file that imports chris_plugin)
-  app.py            arguments + top-level flow, testable without ChRIS
-  runner.py         per-job state machine, thread pool
+  cli.py            the chris_plugin entry point; the only file that imports chris_plugin
+  app.py            options and the top-level flow, testable without ChRIS
+  rows.py           CSV -> jobs: delimiter detection, --searchParam/--columnMap/--skipColumn
+  runner.py         per-job state machine and thread pool; memory raising lives here
   submit.py         idempotent workflow submission
-  monitor.py        poll loop and outcome classification
-  cube_client.py    the single CUBE client; GET retries, POST never
+  monitor.py        the poll loop and outcome classification
+  diagnosis.py      why a failed workflow failed (out of memory or not)
+  diagnoser.py      reads the failed nodes from CUBE and classifies them
+  memory.py         memory parsing and how much to raise
+  cube_client.py    the single CUBE client; reads are retried, writes are not
   pipelines.py      nodes_info building and strict overrides
-  rows.py           CSV -> jobs
-  state.py cache.py manifest, records, cache lookup
-  notifications.py  copied unchanged from pl-dyanon
-  channels.py       pl-notification email channel
+  state.py cache.py the manifest, per-row records, cache lookup
+  notifications.py  notification manager (from pl-dyanon)
+  channels.py       the email channel through pl-notification
+tests/              pytest suite with a fake CUBE (tests/fakes.py)
 ```
 
-## Out-of-memory recovery
+**Why a package, not one file.** The code is split by job so each part can be tested without ChRIS. Only
+`cli.py` needs `chris_plugin`; everything else is plain Python.
+
+**Tests.** `pytest` runs about 130 tests against a fake CUBE, with no network and no Docker. They cover CSV parsing,
+idempotent submission, the retry rules, the memory raise (including where it must stop), caching and re-runs,
+the notification text, and a smoke test of the command line. When you change behaviour, add a test that fails
+without the change.
+
+**Running against a real CUBE during development.** Start a local CUBE, register a small pipeline with a couple of
+nodes, then run `orchestrate` with `--CUBEurl`, `--CUBEtoken`, `--pluginInstanceID` and a two-row CSV.
+
+**Adding a way to read a different CSV layout.** Mappings belong in `rows.py:load_jobs`. A new layout only has to
+produce `Job` objects (a key, an index, a label and per-node overrides).
+
+**Continuous integration.** `.github/workflows/ci.yml` runs the tests in the container on every push and pull
+request, and builds and publishes the image on pushes to `main` and on version tags.
+
+## Building and registering in CUBE
+
+**Build and publish the image.** CUBE has to be able to pull it, so use a registry:
 
 ```shell
-orchestrate ... --pipelineMemory '{"verify-registration": "3Gi"}'   # dedicate memory up front
+docker build -t docker.io/fnndsc/pl-orchestrate:0.1.0 .
+docker push docker.io/fnndsc/pl-orchestrate:0.1.0
 ```
 
-| Option | Default | Meaning |
-|---|---|---|
-| `--pipelineMemory` | none | JSON `{piping title: memory}` (`2048`, `"512Mi"`, `"2Gi"`) applied from the first submission. |
-| `--maxMemoryRetries` | 2 | Memory raises per row. Counted separately from `--maxWorkflowRetries`. |
-| `--memoryFactor` / `--memoryStepMi` | 1.5 / 512 | Growth per raise: the larger of the two, rounded up to 256Mi. |
-| `--maxMemoryMi` | 0 (none) | Your own ceiling; the plugin's `max_memory_limit` always applies too. |
-
-Diagnosis is built in: no second plugin to build or register. Diagnoses record only the kind of evidence (e.g. `OOMKilled`), never log lines.
-Failures that are not memory (timeouts, infrastructure, application errors) never change memory.
-When a row hits the plugin maximum or the retry budget it fails as `OUT_OF_MEMORY`, with the memory it should start at next time.
-
-## Assumptions to verify
-
-Written against what pl-dyanon reveals about CUBE, not against a live server. Check these first:
-
-1. `GET /pipelines/<id>/workflows/` lists workflows and exposes the anchor as
-   `previous_plugin_inst_id` (or `previous_plugin_inst`). If the field is absent the filter is
-   skipped; the before/after comparison still works. (`CubeClient.list_workflow_ids`)
-2. Workflow counters are `finished_jobs`, `errored_jobs`, ... as pl-dyanon reads them.
-3. Plugin instances expose `status`, and, if your CUBE has them, `summary` and `error_code`.
-4. Pipings without parameters do not appear in `nodes_info` (same as pl-dyanon).
-5. `pl-notification` 0.1.0 takes the parameters pl-dyanon passes.
-6. `memory_limit` is accepted per node in `nodes_info` when creating a workflow, and is validated against the plugin's min/max.
-7. The failing instance's `summary.compute.return.job_logs` (last ~1800 characters) contains the runtime's OOM signal (`OOMKilled` on Kubernetes/Docker, exit 137 on Swarm). Without it a memory failure is classed as an application error and not raised.
-8. CUBE `error_code` meanings (CODE13 = timeout, others infrastructure) are inferred from CUBE's log messages.
-9. Nothing else is submitting workflows for the same pipeline and anchor at the same moment.
-
-## Not included (deliberately)
-
-* The reduce step (`pl-topologicalcopy` + reduce pipeline) from pl-dyanon.
-* Domain adapters, e.g. folding `Search_<tag>` columns into a PACS directive. Implement them
-  as a function returning `rows.Job` objects. The same goes for classifying "PACS returned
-  nothing" as a distinct outcome rather than a failure.
-* Resuming a workflow from the failed node. Recovery resubmits the whole row; the failed branch
-  is left in the feed for inspection.
-
-## Development
+**Generate the plugin description:**
 
 ```shell
-pip install -e ".[dev]" && pytest
-docker build -t localhost/fnndsc/pl-orchestrate .
+docker run --rm docker.io/fnndsc/pl-orchestrate:0.1.0 \
+    chris_plugin_info --dock-image docker.io/fnndsc/pl-orchestrate:0.1.0 orchestrate > pl-orchestrate.json
 ```
 
-`notifications.py` and `LICENSE` come from pl-dyanon, and `pipelines.py` is adapted from its
-`pipeline.py`. Update the copyright holder in `LICENSE` to suit.
+Use the full registry name and a version tag. Naming the plugin `orchestrate` matters when the machine has other
+ChRIS plugins installed, because `chris_plugin_info` otherwise asks which one you mean.
+
+**Register it.** Either use `plugin2cube`, which pulls the image from the registry, or upload
+`pl-orchestrate.json` through CUBE's admin interface, naming the compute environment that will run it. Check your
+CUBE version's documentation for the exact steps.
+
+An image that only exists on your machine cannot be pulled by `plugin2cube`. Push it to a registry (Docker Hub,
+ghcr.io or a local `registry:2`) first.
+
+The package must contain exactly one `@chris_plugin` entry point. A second one makes `chris_plugin_info` fail.
+
+## Troubleshooting
+
+| What you see | Why, and what to do |
+|---|---|
+| **More workflows than CSV rows** | The CSV has more rows than you thought, or other CSV files sit in the input directory. Check `find <input> -name '*.csv'` and the `label` column of `results.csv`; narrow the input with `--pattern input.csv`. Cancel the extra workflows in CUBE. |
+| **`pipeline has no piping titled ...` or `... has no parameter ...`** | A node title or parameter in `--searchParam`, `--columnMap` or `--pipelineParams` does not match the pipeline. The message lists the valid names. |
+| **The `Search_` columns are ignored** | You did not pass `--searchParam`. Without it, `Search_` columns only identify the row and never reach the pipeline. |
+| **A tab-separated file looks like one column** | The delimiter is detected from the header line. Make sure the header line contains the separators. Re-save the file from your spreadsheet as CSV. |
+| **`not valid UTF-8`** | A pasted character such as a smart quote or a symbol from Word or email. Open the file in a plain text editor, fix it and save as UTF-8. The message gives the byte offset. |
+| **`wrong number of columns`** | An unquoted comma inside a cell, or a missing field. The message gives the line. |
+| **`every Search_ column is blank`** | A row would query without any filter. Fill at least one search column or mark the row in the skip column. |
+| **`Connection timed out` while scheduling** | Usually transient. The plugin retries on its own. If rows still fail, run it again as a child of the previous node; finished rows are cached. |
+| **Permission errors, or no output files** | The destination folders (for example `Dicom path`) must be world-writable under `/neuro`, otherwise the pipeline cannot push data there. |
+| **Cannot query or retrieve from PACS** | Your account probably lacks PACS access. Ask for the `pacs_users` group, as described in the tutorial. |
+| **`401` or `403`** | The token is missing, expired or not allowed to use the pipeline. |
+| **Exit code 2 and nothing submitted** | Setup failed. The first error in the log says why; no workflow was created. |
+| **A memory failure was not raised** | The runtime's out-of-memory signal was not in the job logs CUBE returned, or the node was already at the plugin's maximum. See `message` in `results.csv`. |
+| **`pull access denied` when registering** | `plugin2cube` pulls the image from a registry. A locally built image has to be pushed first. |
+| **`Found multiple ChRIS plugin distributions`** | `chris_plugin_info` found several plugins installed. Pass the name `orchestrate` as the last argument, or run it inside the container. |
+
+## License
+
+MIT. See [LICENSE](LICENSE).
