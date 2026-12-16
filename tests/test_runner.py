@@ -1,3 +1,4 @@
+import json
 
 import pytest
 
@@ -245,3 +246,87 @@ def test_overrides_fail_fast_on_typos():
     nodes = [{"title": "A", "plugin_parameter_defaults": [{"name": "p", "default": None}]}]
     with pytest.raises(PermanentError, match="no parameter"):
         apply_overrides(nodes, {"A": {"q": 1}})
+
+
+# ---------------------------------------------------------------- bulk query/retrieve CSV as it is
+TUTORIAL_CSV = (
+    "Folder name\tSearch_PatientID\tSearch_StudyDate\tSearch_Modality\tDicom path\t"
+    "Dicom anonymized path\tNifti path\tstatus\n"
+    "sub-MAP-CGYP-ses06\tPATIENT_001\t20261216\tOT\t/p/not_anon/sub-MAP-CGYP-ses06\t"
+    "/p/anon/sub-MAP-CGYP-ses06\t/p/nifti/sub-MAP-CGYP-ses06\t\n"
+    "sub-MAP-N1AU-ses74\tPATIENT_002\t20261216\tOT\t/p/not_anon/sub-MAP-N1AU-ses74\t"
+    "/p/anon/sub-MAP-N1AU-ses74\t/p/nifti/sub-MAP-N1AU-ses74\t\n"
+    "sub-MAP-25AC-ses16\tPATIENT_001\t20261216\tOT\t/p/not_anon/sub-MAP-25AC-ses16\t"
+    "/p/anon/sub-MAP-25AC-ses16\t/p/nifti/sub-MAP-25AC-ses16\t\n"
+    "sub-MAP-WYGV-ses39\tPATIENT_002\t20261216\tOT\t/p/not_anon/sub-MAP-WYGV-ses39\t"
+    "/p/anon/sub-MAP-WYGV-ses39\t/p/nifti/sub-MAP-WYGV-ses39\t\n")
+
+
+def tutorial_file(tmp_path, text=TUTORIAL_CSV, name="bulk.csv"):
+    f = tmp_path / name
+    f.write_text(text)
+    return f
+
+
+def test_tab_separated_files_are_split_into_columns(tmp_path):
+    rows = read_rows(tutorial_file(tmp_path))
+    assert len(rows) == 4 and rows[0]["Search_PatientID"] == "PATIENT_001"
+    assert rows[1]["Folder name"] == "sub-MAP-N1AU-ses74" and rows[0]["status"] == ""
+
+
+@pytest.mark.parametrize("sep", [",", ";"])
+def test_comma_and_semicolon_files_still_split(tmp_path, sep):
+    f = tmp_path / "x.csv"
+    f.write_text(f"a{sep}b\n1{sep}2\n")
+    assert read_rows(f) == [{"a": "1", "b": "2"}]
+
+
+def test_search_columns_become_one_json_directive_per_row(tmp_path):
+    jobs = load_jobs([tutorial_file(tmp_path)], {}, {}, search_param="PACS-query.PACSdirective")
+    assert len(jobs) == 4
+    directive = json.loads(jobs[1].overrides["PACS-query"]["PACSdirective"])
+    assert directive == {"PatientID": "PATIENT_002", "StudyDate": "20261216", "Modality": "OT"}
+    assert set(jobs[0].overrides) == {"PACS-query"}          # nothing else is touched
+
+
+def test_blank_search_cells_do_not_filter_and_patterns_pass_through(tmp_path):
+    f = tutorial_file(tmp_path, "Search_PatientID,Search_Modality,Search_SeriesDescription\n"
+                                "021345,,*sag t1*\n")
+    job = load_jobs([f], {}, {}, search_param="Q.directive")[0]
+    assert json.loads(job.overrides["Q"]["directive"]) == {"PatientID": "021345",
+                                                           "SeriesDescription": "*sag t1*"}
+
+
+def test_a_row_with_every_search_cell_blank_is_refused_not_run_unfiltered(tmp_path):
+    f = tutorial_file(tmp_path, "Search_PatientID,Search_Modality\n1,MR\n,\n")
+    with pytest.raises(PermanentError, match="line 3: every Search_ column is blank"):
+        load_jobs([f], {}, {}, search_param="Q.directive")
+
+
+def test_rows_marked_in_the_status_column_are_skipped(tmp_path):
+    text = TUTORIAL_CSV.splitlines()
+    text[2] += "x"                                             # mark the second data row
+    f = tutorial_file(tmp_path, "\n".join(text) + "\n")
+    jobs = load_jobs([f], {}, {}, search_param="Q.d", skip_column="status")
+    assert [j.label.split(",")[0] for j in jobs] == [
+        "Folder name=sub-MAP-CGYP-ses06", "Folder name=sub-MAP-25AC-ses16",
+        "Folder name=sub-MAP-WYGV-ses39"]
+    assert [j.index for j in jobs] == [0, 1, 2]
+
+
+def test_column_map_sends_path_columns_to_their_parameters(tmp_path):
+    cmap = {"Dicom path": "PACS-retrieve.dicomPath", "Nifti path": "Convert.outputPath"}
+    job = load_jobs([tutorial_file(tmp_path)], {}, {}, column_map=cmap)[0]
+    assert job.overrides == {"PACS-retrieve": {"dicomPath": "/p/not_anon/sub-MAP-CGYP-ses06"},
+                             "Convert": {"outputPath": "/p/nifti/sub-MAP-CGYP-ses06"}}
+
+
+def test_without_the_options_search_columns_stay_identity_only(tmp_path):
+    jobs = load_jobs([tutorial_file(tmp_path)], {}, {})
+    assert len(jobs) == 4 and all(j.overrides == {} for j in jobs)
+
+
+@pytest.mark.parametrize("bad", ["PACSdirective", ".x", "x."])
+def test_a_search_target_must_name_a_piping_and_a_parameter(tmp_path, bad):
+    with pytest.raises(PermanentError, match="must look like"):
+        load_jobs([tutorial_file(tmp_path)], {}, {}, search_param=bad)

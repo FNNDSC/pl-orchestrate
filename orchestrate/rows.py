@@ -5,8 +5,14 @@ overrides that parameter of that piping for the row. Columns without a dot are c
 along as the row's identity (they feed the cache key and the results table) but do not
 change the pipeline. Blank cells keep the pipeline default.
 
-Domain-specific mappings (e.g. pl-dyanon's ``Search_<tag>`` columns folded into one JSON
-``PACSdirective``) belong in an adapter that returns the same ``Job`` objects.
+Three optional mappings let a CSV laid out for the bulk query/retrieve tutorial be used as it is:
+
+* ``search_param`` ("<piping title>.<parameter>"): every ``Search_<tag>`` column is folded into one
+  JSON object, ``{"<tag>": value}``, and set as that parameter (pl-dyanon's ``PACSdirective``).
+  Blank cells are left out, so they do not filter on that tag.
+* ``column_map``: ``{"<column>": "<piping title>.<parameter>"}`` for columns whose header cannot
+  carry the target itself, such as ``Dicom path``.
+* ``skip_column``: a row with anything in this column (the tutorial's ``status``) is skipped.
 """
 
 from __future__ import annotations
@@ -17,6 +23,8 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from loguru import logger
 
 from .cache import WORK_DIR_NAME
 from .errors import PermanentError
@@ -37,11 +45,25 @@ def find_csvs(inputdir: Path, pattern: str) -> list[Path]:
     )
 
 
+DELIMITERS = (",", "\t", ";")
+
+
+def delimiter_of(header: str) -> str:
+    """The delimiter a header line uses: the one of ``,`` tab ``;`` it has most of.
+
+    A file saved from a spreadsheet is often tab-separated; reading that as commas would
+    give one column.
+    """
+    return max(DELIMITERS, key=header.count) if any(d in header for d in DELIMITERS) else ","
+
+
 def read_rows(path: Path) -> list[dict[str, str]]:
     """Strict CSV read with errors a user can act on (stray bytes, ragged rows)."""
     try:
         with path.open(newline="", encoding="utf-8-sig") as fh:
-            reader = csv.DictReader(fh)
+            delimiter = delimiter_of(fh.readline())
+            fh.seek(0)
+            reader = csv.DictReader(fh, delimiter=delimiter)
             rows = []
             for line_no, row in enumerate(reader, start=2):
                 if None in row or any(v is None for v in row.values()):
@@ -63,11 +85,29 @@ def job_key(fingerprint: dict, row: dict[str, str]) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
-def load_jobs(files: list[Path], static_overrides: dict, fingerprint: dict) -> list[Job]:
+def split_target(target: str, what: str) -> tuple[str, str]:
+    """``"<piping title>.<parameter>"`` -> (title, parameter); titles may contain dots."""
+    title, dot, param = target.rpartition(".")
+    if not dot or not title or not param:
+        raise PermanentError(f"{what} {target!r} must look like '<piping title>.<parameter>'")
+    return title, param
+
+
+def load_jobs(files: list[Path], static_overrides: dict, fingerprint: dict,
+              search_param: str = "", column_map: dict[str, str] | None = None,
+              skip_column: str = "") -> list[Job]:
+    """One job per row of ``files``; identical rows stay separate jobs."""
     jobs: list[Job] = []
     seen: dict[str, int] = {}
+    marked = 0
+    column_map = column_map or {}
+    search_target = split_target(search_param, "--searchParam") if search_param else None
+    targets = {column: split_target(t, f"--columnMap[{column!r}]") for column, t in column_map.items()}
     for path in files:
-        for row in read_rows(path):
+        for line_no, row in enumerate(read_rows(path), start=2):
+            if skip_column and row.get(skip_column, ""):
+                marked += 1
+                continue
             base = job_key(fingerprint, row)
             n = seen.get(base, 0)
             seen[base] = n + 1
@@ -75,12 +115,30 @@ def load_jobs(files: list[Path], static_overrides: dict, fingerprint: dict) -> l
 
             overrides: dict[str, dict[str, Any]] = {
                 title: dict(params) for title, params in static_overrides.items()}
+            search: dict[str, str] = {}
             for column, value in row.items():
-                if "." not in column or value == "":
+                if value == "":
                     continue
-                title, param = column.rsplit(".", 1)
+                if column in targets:
+                    title, param = targets[column]
+                elif search_target and column.startswith("Search_") and len(column) > 7:
+                    search[column[7:]] = value
+                    continue
+                elif "." in column:
+                    title, param = column.rsplit(".", 1)
+                else:
+                    continue
                 overrides.setdefault(title, {})[param] = value
+            if search_target:
+                if not search:
+                    raise PermanentError(
+                        f"{path.name} line {line_no}: every Search_ column is blank, which would "
+                        f"query without any filter; fill at least one or mark the row in "
+                        f"{skip_column or 'a skip column'}")
+                overrides.setdefault(search_target[0], {})[search_target[1]] = json.dumps(search)
 
             label = ", ".join(f"{k}={v}" for k, v in list(row.items())[:3])
             jobs.append(Job(key=key, index=len(jobs), label=label, overrides=overrides))
+    if marked:
+        logger.info(f"skipped {marked} rows marked in the {skip_column!r} column")
     return jobs

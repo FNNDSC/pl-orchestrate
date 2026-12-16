@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shutil
@@ -20,6 +21,7 @@ from .errors import OrchestrateError, PermanentError
 from .memory import to_mi
 from .notifications import (ConsoleChannel, NotificationContext, NotificationEvent,
                             NotificationManager)
+from .pipelines import apply_overrides
 from .rows import find_csvs, load_jobs
 from .runner import Orchestrator, RunnerConfig, RunSummary
 from .state import RunState, write_results_csv
@@ -32,6 +34,14 @@ parser = ArgumentParser(description="Run a CUBE pipeline per CSV row, monitor it
                         formatter_class=ArgumentDefaultsHelpFormatter)
 parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
 parser.add_argument("--pattern", default="**/*.csv", help="glob of input CSV files")
+parser.add_argument("--searchParam", default="",
+                    help="'<piping title>.<parameter>' that receives every Search_<tag> column "
+                         "of a row as one JSON object, e.g. 'PACS-query.PACSdirective'")
+parser.add_argument("--columnMap", default="",
+                    help='JSON {"<column>": "<piping title>.<parameter>"} for columns such as '
+                         '"Dicom path" whose header cannot name the target')
+parser.add_argument("--skipColumn", default="",
+                    help="rows with anything in this column (e.g. status) are skipped")
 parser.add_argument("--pluginInstanceID", default="",
                     help="plugin instance to anchor workflows on (default: $CHRIS_PREV_PLG_INST_ID)")
 parser.add_argument("--CUBEurl", default="http://localhost:8000/api/v1/",
@@ -77,6 +87,18 @@ def parse_static_overrides(raw: str) -> dict:
         raise PermanentError(f"--pipelineParams is not valid JSON: {ex}") from ex
     if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
         raise PermanentError('--pipelineParams must look like {"title": {"param": value}}')
+    return data
+
+
+def parse_column_map(raw: str) -> dict:
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError as ex:
+        raise PermanentError(f"--columnMap is not valid JSON: {ex}") from ex
+    if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+        raise PermanentError('--columnMap must look like {"column": "piping title.parameter"}')
     return data
 
 
@@ -143,8 +165,14 @@ def run_plugin(options: Namespace, inputdir: Path, outputdir: Path, client=None,
         if not files:
             raise PermanentError(f"no input files match {options.pattern!r} in the input directory")
         fingerprint = {"pipeline": options.pipelineName, "static": static}
-        jobs = load_jobs(files, static, fingerprint)
+        jobs = load_jobs(files, static, fingerprint, options.searchParam,
+                         parse_column_map(options.columnMap), options.skipColumn)
         pipeline = client.get_pipeline_def(options.pipelineName)  # fail fast on a bad name
+        for job in jobs:  # a wrong node title or parameter stops the run before anything is submitted
+            try:
+                apply_overrides(copy.deepcopy(pipeline.nodes_info), job.overrides)
+            except PermanentError as ex:
+                raise PermanentError(f"row {job.index + 1}: {ex}") from ex
         unknown = sorted(set(base_memory) - set(pipeline.pipings))
         if unknown:
             raise PermanentError(f"--pipelineMemory names nodes the pipeline does not have: "

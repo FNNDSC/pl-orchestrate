@@ -10,8 +10,6 @@ It is a hardened take on the orchestration half of [pl-dyanon](https://github.co
 reads the same CSV layout as the
 [bulk query/retrieve tutorial](https://chrisproject.org/docs/tutorials/bulk_query_retrieve).
 
-> **Status:** unit tests, a fake-CUBE end-to-end test and a CLI smoke test pass. The plugin has **not yet been run
-> against a real CUBE**.
 
 ## Contents
 

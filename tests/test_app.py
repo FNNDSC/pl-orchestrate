@@ -1,4 +1,6 @@
 
+import json
+
 import pytest
 
 from orchestrate.app import (EXIT_JOBS_FAILED, EXIT_OK, EXIT_SETUP_FAILED, parser,
@@ -161,5 +163,59 @@ def test_bad_pipeline_memory_is_a_setup_error(dirs, raw):
     inp, out = dirs
     cube = FakeCube()
     assert run_plugin(opts(pipelineMemory=raw), inp, out, client=cube,
+                      sleep=lambda s: None) == EXIT_SETUP_FAILED
+    assert cube.posts == 0
+
+
+def test_the_tutorial_csv_runs_as_it_is_with_each_rows_own_values(tmp_path):
+    inp, out = tmp_path / "in", tmp_path / "out"
+    inp.mkdir()
+    out.mkdir()
+    rows = ["Folder name\tSearch_PatientID\tSearch_StudyDate\tSearch_Modality\tDicom path\tstatus",
+            "sub-A\tPATIENT_001\t20261216\tOT\t/neuro/a\t",
+            "sub-B\tPATIENT_002\t20261217\tMR\t/neuro/b\t",
+            "sub-C\tPATIENT_003\t20261218\tCT\t/neuro/c\tskip"]
+    (inp / "bulk.csv").write_text("\n".join(rows) + "\n")
+    cube = FakeCube()
+    code = run_plugin(opts(searchParam="PACS-query.PACSdirective", skipColumn="status",
+                           columnMap='{"Dicom path": "PACS-retrieve.inputJSONfile"}'),
+                      inp, out, client=cube, sleep=lambda s: None)
+    assert code == EXIT_OK and len(cube.workflows) == 2        # the marked row never ran
+
+    def sent(wid, title):
+        node = next(n for n in cube.workflows[wid]["nodes_info"] if n["title"] == title)
+        return {d["name"]: d["default"] for d in node["plugin_parameter_defaults"]}
+    first, second = sorted(cube.workflows)
+    assert json.loads(sent(first, "PACS-query")["PACSdirective"]) == {
+        "PatientID": "PATIENT_001", "StudyDate": "20261216", "Modality": "OT"}
+    assert json.loads(sent(second, "PACS-query")["PACSdirective"]) == {
+        "PatientID": "PATIENT_002", "StudyDate": "20261217", "Modality": "MR"}
+    assert sent(first, "PACS-retrieve")["inputJSONfile"] == "/neuro/a"
+    assert sent(second, "PACS-retrieve")["inputJSONfile"] == "/neuro/b"
+
+
+@pytest.mark.parametrize("flag,value", [("columnMap", "{broken"), ("columnMap", '["x"]'),
+                                        ("searchParam", "NoDot")])
+def test_bad_mapping_options_are_setup_errors_before_anything_is_submitted(dirs, flag, value):
+    inp, out = dirs
+    cube = FakeCube()
+    assert run_plugin(opts(**{flag: value}), inp, out, client=cube,
+                      sleep=lambda s: None) == EXIT_SETUP_FAILED
+    assert cube.posts == 0
+
+
+@pytest.mark.parametrize("csv_text,flags", [
+    ("Search_PatientID\n1\n", {"searchParam": "No-such-node.directive"}),
+    ("Search_PatientID\n1\n", {"searchParam": "PACS-query.no_such_parameter"}),
+    ("x,PACS-query.nope\n1,2\n", {}),
+])
+def test_a_wrong_node_or_parameter_stops_the_run_before_anything_is_submitted(
+        tmp_path, csv_text, flags):
+    inp, out = tmp_path / "in", tmp_path / "out"
+    inp.mkdir()
+    out.mkdir()
+    (inp / "a.csv").write_text(csv_text)
+    cube = FakeCube()
+    assert run_plugin(opts(**flags), inp, out, client=cube,
                       sleep=lambda s: None) == EXIT_SETUP_FAILED
     assert cube.posts == 0
