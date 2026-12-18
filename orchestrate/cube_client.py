@@ -55,6 +55,7 @@ class PipingInfo:
     id: int
     plugin_id: Optional[int] = None
     memory_limit_mi: Optional[int] = None
+    previous_id: Optional[int] = None   # the piping above it; None for the pipeline's first node
 
 
 @dataclass
@@ -72,6 +73,13 @@ class PipelineDef:
 
 @dataclass
 class WorkflowCounters:
+    """How many of a workflow's nodes are in each state, as CUBE counts them.
+
+    CUBE reports one ``<state>_jobs`` field per state (created, waiting, copying, started,
+    uploading, finished, ...). ``other`` holds every state not named here, so ``total`` is
+    the number of nodes that still exist whatever states CUBE has: listing the states by
+    hand made a node that was copying or uploading look as if it had been deleted.
+    """
     finished: int = 0
     errored: int = 0
     cancelled: int = 0
@@ -80,15 +88,32 @@ class WorkflowCounters:
     scheduled: int = 0
     started: int = 0
     registering: int = 0
+    other: int = 0
+
+    NAMED = ("finished", "errored", "cancelled", "created", "waiting", "scheduled",
+             "started", "registering")
+
+    @classmethod
+    def from_fields(cls, fields: dict) -> "WorkflowCounters":
+        """Build from a workflow's flattened fields: every ``*_jobs`` value is counted."""
+        counts = {k[: -len("_jobs")]: int(v or 0) for k, v in fields.items()
+                  if k.endswith("_jobs") and isinstance(v, (int, float, str))
+                  and str(v).lstrip("-").isdigit()}
+        named = {n: counts.pop(n, 0) for n in cls.NAMED}
+        return cls(**named, other=sum(counts.values()))
 
     @property
     def total(self) -> int:
-        return (self.finished + self.errored + self.cancelled + self.created
-                + self.waiting + self.scheduled + self.started + self.registering)
+        return sum(getattr(self, n) for n in self.NAMED) + self.other
 
     @property
     def failed(self) -> bool:
         return self.errored > 0 or self.cancelled > 0
+
+
+def _version_key(version) -> tuple:
+    """Order versions such as ``0.9.1`` < ``0.10.0``; anything unparsable sorts first."""
+    return tuple(int(p) if p.isdigit() else -1 for p in str(version or "").split("."))
 
 
 class CubeClient:
@@ -170,7 +195,8 @@ class CubeClient:
             pipings = {
                 p["title"]: PipingInfo(id=_to_id(p.get("id")),
                                        plugin_id=_to_id(p.get("plugin_id")),
-                                       memory_limit_mi=to_mi(p.get("memory_limit")))
+                                       memory_limit_mi=to_mi(p.get("memory_limit")),
+                                       previous_id=_to_id(p.get("previous_id")))
                 for p in piping_items if p.get("title")
             }
             params = [flatten(i) for i in
@@ -198,40 +224,44 @@ class CubeClient:
 
 
     def _find_pipeline_id(self, name: str) -> int:
-        items = self.get_items(f"/pipelines/search/?{urlencode({'name': name})}")
-        found = [flatten(i) for i in items]
-        exact = [f for f in found if f.get("name") == name]
-        candidates = exact or found
+        # name_exact, not name: the latter is a substring search that returns one page of 10,
+        # so the pipeline wanted could be on a page that is never read.
+        query = urlencode({"name_exact": name, "limit": 100})
+        found = [flatten(i) for i in self.get_items(f"/pipelines/search/?{query}")]
+        candidates = [f for f in found if f.get("name") == name]
         if len(candidates) == 1:
             return int(candidates[0]["id"])
         if not candidates:
             raise PermanentError(f"no pipeline named {name!r}")
-        raise PermanentError(
-            f"pipeline name {name!r} is ambiguous: {[c.get('name') for c in candidates]}")
+        raise PermanentError(f"pipeline name {name!r} is ambiguous: ids "
+                             f"{[c.get('id') for c in candidates]}")
 
-    def list_workflow_ids(self, pipeline_id: int, previous_id: int) -> set[int]:
-        """IDs of existing workflows of ``pipeline_id`` anchored at ``previous_id``.
+    def find_workflow_ids(self, previous_id: int, title: str) -> set[int]:
+        """IDs of the workflows whose first node sits under ``previous_id`` with exactly
+        this instance title.
 
-        ASSUMPTION to verify on your CUBE: ``GET /pipelines/<id>/workflows/`` lists
-        workflows and exposes the anchor as ``previous_plugin_inst_id`` (or
-        ``previous_plugin_inst``). If neither field is present the anchor filter is
-        skipped; this stays correct because the submitter only compares before/after
-        snapshots of this same list.
+        ``GET /pipelines/<id>/workflows/`` cannot be used for this: it lists the pipeline's
+        workflows of every user and every feed, and the anchor is not a readable field of
+        it. Plugin instances can be searched by ``previous_id`` and ``title`` and carry
+        their ``workflow_id``. CUBE's title filter matches substrings, so the exact
+        comparison is made here (the same lookup pl-dymap uses to find its children).
         """
+        query = urlencode({"previous_id": previous_id, "title": title, "limit": 1000})
         ids: set[int] = set()
-        for item in self.get_items(f"/pipelines/{pipeline_id}/workflows/?limit=1000"):
-            fields = flatten(item)
-            anchor = _to_id(fields.get("previous_plugin_inst_id",
-                                       fields.get("previous_plugin_inst")))
-            if anchor is not None and anchor != int(previous_id):
+        for item in self.get_items(f"/plugins/instances/search/?{query}"):
+            f = flatten(item)
+            if f.get("title") != title or _to_id(f.get("previous_id")) != int(previous_id):
                 continue
-            wid = _to_id(fields.get("id"))
+            wid = _to_id(f.get("workflow_id"))
             if wid is not None:
                 ids.add(wid)
         return ids
 
-    def post_workflow(self, pipeline_id: int, previous_id: int, nodes_info: list) -> int:
+    def post_workflow(self, pipeline_id: int, previous_id: int, nodes_info: list,
+                      title: str = "") -> int:
         payload = {"previous_plugin_inst_id": previous_id, "nodes_info": json.dumps(nodes_info)}
+        if title:
+            payload["title"] = title
         for item in self.post(f"/pipelines/{pipeline_id}/workflows/", payload):
             wid = _to_id(flatten(item).get("id"))
             if wid is not None:
@@ -242,17 +272,7 @@ class CubeClient:
 
     def get_workflow_counters(self, workflow_id: int) -> WorkflowCounters:
         items = self.get_items(f"/pipelines/workflows/{workflow_id}/")
-        f = flatten(items[0]) if items else {}
-        return WorkflowCounters(
-            finished=f.get("finished_jobs") or 0,
-            errored=f.get("errored_jobs") or 0,
-            cancelled=f.get("cancelled_jobs") or 0,
-            created=f.get("created_jobs") or 0,
-            waiting=f.get("waiting_jobs") or 0,
-            scheduled=f.get("scheduled_jobs") or 0,
-            started=f.get("started_jobs") or 0,
-            registering=f.get("registering_jobs") or 0,
-        )
+        return WorkflowCounters.from_fields(flatten(items[0]) if items else {})
 
     def get_workflow_instances(self, workflow_id: int) -> list[dict]:
         return [flatten(i) for i in self.get_items(
@@ -274,13 +294,17 @@ class CubeClient:
 
     def create_plugin_instance(self, plugin_name: str, params: dict,
                                version: Optional[str] = None) -> int:
-        query = {"name": plugin_name}
+        query = {"name_exact": plugin_name, "limit": 100}
         if version:
             query["version"] = version
-        found = [flatten(i) for i in self.get_items(f"/plugins/search/?{urlencode(query)}")]
+        found = [f for f in (flatten(i) for i in
+                             self.get_items(f"/plugins/search/?{urlencode(query)}"))
+                 if f.get("name") == plugin_name and (not version or f.get("version") == version)]
         if not found:
-            raise PermanentError(f"no plugin found matching {query}")
-        for item in self.post(f"/plugins/{found[0]['id']}/instances/", params):
+            raise PermanentError(f"no plugin named {plugin_name!r}"
+                                 + (f" version {version!r}" if version else ""))
+        newest = max(found, key=lambda f: (_version_key(f.get("version")), int(f["id"])))
+        for item in self.post(f"/plugins/{newest['id']}/instances/", params):
             iid = _to_id(flatten(item).get("id"))
             if iid is not None:
                 return iid

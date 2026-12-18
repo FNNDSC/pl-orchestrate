@@ -5,8 +5,10 @@ pman sources):
 
 * ``summary.compute.return.job_logs``: the last 1800 characters of the job's logs. On
   Kubernetes, pman appends the container's termination reason (``OOMKilled``) to the logs
-  when the job is killed; Docker flags the container as OOM-killed and Swarm reports exit
-  code 137. This is the signal for "not enough memory".
+  when the job is killed. This is the signal for "not enough memory", and it is Kubernetes
+  only: the Docker and Swarm managers keep the OOM signal in a status or message that CUBE
+  never stores, so there a memory kill looks like an ordinary application error and
+  memory is not raised.
 * ``error_code``: CUBE-side failure codes, all about getting a job to run or collecting
   its results (``CODE13`` is "exceeded maximum execution time"). None of them means
   out-of-memory. Their meanings here come from CUBE's log messages; verify before relying

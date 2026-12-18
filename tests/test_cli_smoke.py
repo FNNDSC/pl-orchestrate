@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -42,16 +43,23 @@ class Stub(BaseHTTPRequestHandler):
         if path == "/api/v1/pipelines/search/":
             return self._send(200, items({"id": PIPE, "name": "good-pipeline"}))
         if path == f"/api/v1/pipelines/{PIPE}/pipings/":
-            return self._send(200, items(*({"id": i} for i in TITLES)))
+            return self._send(200, items(*({"id": i, "title": t, "previous_id": i - 1 or None}
+                                           for i, t in TITLES.items())))
         if path == f"/api/v1/pipelines/{PIPE}/parameters/":
             return self._send(200, items(*(
                 {"plugin_piping_id": i, "previous_plugin_piping_id": i - 1 or None,
                  "plugin_piping_title": t, "param_name": "PACSdirective", "value": None}
                 for i, t in TITLES.items())))
-        if path == f"/api/v1/pipelines/{PIPE}/workflows/":
+        if path == "/api/v1/plugins/instances/search/":
+            # Like CUBE: substring title match, any user's workflows; the anchor of a
+            # workflow is only visible as the previous_id of its first node.
+            query = parse_qs(urlparse(self.path).query)
+            wanted, anchor = query["title"][0], int(query["previous_id"][0])
             with st["lock"]:
-                return self._send(200, items(*({"id": w, "previous_plugin_inst_id": 1}
-                                               for w in st["workflows"])))
+                return self._send(200, items(*(
+                    {"id": w * 10, "title": t, "previous_id": 1, "workflow_id": w}
+                    for w, t in st["workflows"].items()
+                    if wanted.lower() in t.lower() and anchor == 1)))
         if path.startswith("/api/v1/pipelines/workflows/") and path.endswith("/plugininstances/"):
             wid = int(path.split("/")[-3])
             return self._send(200, items(*({"id": wid * 10 + n, "status": "finishedSuccessfully"}
@@ -67,11 +75,13 @@ class Stub(BaseHTTPRequestHandler):
 
     def do_POST(self):
         st = self.server.state
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        nodes = json.loads(body["nodes_info"])
+        first = next(n["title"] for n in nodes if n["previous_piping_id"] is None)
         with st["lock"]:
             st["posts"] += 1
             wid = 100 + len(st["workflows"]) + 1
-            st["workflows"].append(wid)
+            st["workflows"][wid] = first
             if st["posts"] == 1:          # created server-side, but the client sees a 500
                 return self._send(500)
         self._send(200, items({"id": wid}))
@@ -79,7 +89,7 @@ class Stub(BaseHTTPRequestHandler):
 
 def test_cli_end_to_end_survives_a_post_that_failed_after_creating_the_workflow(tmp_path):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
-    server.state = {"lock": threading.Lock(), "workflows": [], "posts": 0, "polls": {}}
+    server.state = {"lock": threading.Lock(), "workflows": {}, "posts": 0, "polls": {}}
     threading.Thread(target=server.serve_forever, daemon=True).start()
     inp, out = tmp_path / "in", tmp_path / "out"
     inp.mkdir()

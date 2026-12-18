@@ -6,7 +6,7 @@ from orchestrate.cache import ResultCache
 from orchestrate.diagnosis import Cause, classify, OOM_PATTERNS
 from orchestrate.errors import PermanentError, TransientError
 from orchestrate.memory import next_memory, to_mi
-from orchestrate.pipelines import apply_resources
+from orchestrate.pipelines import apply_resources, base_title
 from orchestrate.rows import Job
 from orchestrate.runner import Orchestrator, RunnerConfig
 from orchestrate.state import JobRecord, JobStatus, RunState
@@ -120,7 +120,7 @@ def one_job():
 
 def posted_memory(cube):
     """{workflow id: {piping title: memory_limit or None}} as actually POSTed."""
-    return {wid: {n["title"]: n.get("memory_limit") for n in w["nodes_info"]}
+    return {wid: {base_title(n["title"]): n.get("memory_limit") for n in w["nodes_info"]}
             for wid, w in cube.workflows.items()}
 
 
@@ -234,3 +234,39 @@ def test_without_oom_evidence_the_errored_node_not_the_cancelled_one_is_the_caus
              failed_node("PACS-retrieve", logs="ValueError", code="CODE13", node_id=2)]
     d = classify(nodes)
     assert d.cause is Cause.TIMEOUT and d.node_id == 2
+
+
+def test_a_failure_of_the_first_node_is_mapped_through_its_submission_tag():
+    """The first node of every workflow carries a unique tag in its instance title, so
+    the title CUBE reports for it is not the piping title the memory is set by."""
+    cube = fails_then_succeeds([oom_node(memory=1024, title="PACS-query [orch-12345678]", node_id=1)])
+    rec = make(cube, max_workflow_attempts=1).run(one_job()).records[0]
+    assert rec.status is JobStatus.SUCCEEDED and rec.attempts == 2
+    first, second = (posted_memory(cube)[w] for w in sorted(cube.workflows))
+    assert first["PACS-query"] is None and second["PACS-query"] == 1536
+    assert rec.resources == {"PACS-query": 1536}
+
+
+# ------------------------------------------- what an earlier run needed is clamped to today's limits
+def earlier(mi):
+    return {"k0": JobRecord(key="k0", index=0, status=JobStatus.FAILED, resources={TITLE: mi})}
+
+
+def test_remembered_memory_is_clamped_to_max_memory_mi():
+    cube = FakeCube()
+    rec = make(cube, previous=earlier(9000), max_memory_mi=4096).run(one_job()).records[0]
+    assert rec.status is JobStatus.SUCCEEDED
+    assert posted_memory(cube)[101][TITLE] == 4096
+
+
+def test_remembered_memory_is_clamped_to_the_plugins_maximum():
+    cube = FakeCube()
+    cube.limits[13] = {"min_memory_limit": None, "max_memory_limit": 3072}
+    make(cube, previous=earlier(9000)).run(one_job())
+    assert posted_memory(cube)[101][TITLE] == 3072
+
+
+def test_remembered_memory_within_the_limits_is_used_as_it_is():
+    cube = FakeCube()
+    make(cube, previous=earlier(2560), max_memory_mi=4096).run(one_job())
+    assert posted_memory(cube)[101][TITLE] == 2560

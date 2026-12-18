@@ -11,6 +11,8 @@ with two deliberate differences:
 
 from __future__ import annotations
 
+import re
+import uuid
 from typing import Any
 
 from .errors import PermanentError
@@ -81,3 +83,54 @@ def apply_overrides(nodes_info: list[dict], overrides: dict[str, dict[str, Any]]
                 )
             defaults[name]["default"] = value
     return nodes_info
+
+
+# ---------------------------------------------------------------------- finding our workflow
+# A timed-out POST may or may not have created a workflow. To find out without ever
+# mistaking someone else's workflow for ours, each submission gives the first node of the
+# workflow an instance title that nobody else will use, and the submitter later searches
+# for exactly that title under its own anchor.
+_TAG_RE = re.compile(r" \[orch-[0-9a-f]{8}\]$")
+MAX_TITLE = 100   # CUBE's limit for a plugin instance title
+
+
+def new_tag() -> str:
+    return f"orch-{uuid.uuid4().hex[:8]}"
+
+
+def tagged_title(piping_title: str, tag: str) -> str:
+    """``"PACS-query"`` -> ``"PACS-query [orch-1a2b3c4d]"``."""
+    suffix = f" [{tag}]"
+    return piping_title[: MAX_TITLE - len(suffix)] + suffix
+
+
+def base_title(instance_title: str) -> str:
+    """Undo ``tagged_title``: the piping title an instance title stands for."""
+    return _TAG_RE.sub("", instance_title or "")
+
+
+def tag_first_node(nodes_info: list[dict], pipings: dict, tag: str) -> tuple[list[dict], str]:
+    """Copy ``nodes_info`` with the pipeline's first node retitled by ``tagged_title``.
+
+    Returns the copy and the exact title to search for. The first node is added (with no
+    parameters) when ``nodes_info`` leaves it out, as it does for a node without parameters.
+    """
+    nodes = [dict(n) for n in nodes_info]
+    firsts = [n for n in nodes if n.get("previous_piping_id") is None
+              and "previous_piping_id" in n]
+    if len(firsts) == 1:
+        node = firsts[0]
+    else:
+        roots = [t for t, p in pipings.items() if p.previous_id is None]
+        if len(roots) != 1:
+            raise PermanentError(
+                "cannot tell which node is the first of the pipeline; "
+                f"candidates: {sorted(roots) or sorted(pipings)}")
+        title = roots[0]
+        node = next((n for n in nodes if n.get("title") == title), None)
+        if node is None:
+            node = {"piping_id": pipings[title].id, "title": title,
+                    "plugin_parameter_defaults": []}
+            nodes.append(node)
+    node["title"] = tagged_title(node["title"], tag)
+    return nodes, node["title"]

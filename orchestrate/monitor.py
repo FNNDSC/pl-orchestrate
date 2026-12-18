@@ -15,6 +15,7 @@ from typing import Callable
 from loguru import logger
 
 from .errors import NotFoundError, OrchestrateError, TransientError
+from .pipelines import base_title
 
 
 class Outcome(str, Enum):
@@ -38,7 +39,7 @@ def describe_failures(instances: list[dict]) -> str:
         return "no failed node details available"
     parts = []
     for i in instances:
-        name = i.get("title") or i.get("plugin_name") or "?"
+        name = base_title(i.get("title")) or i.get("plugin_name") or "?"
         bit = f"node {i.get('id', '?')} ({name}) {i.get('status', '')}"
         if i.get("error_code"):
             bit += f" [{i['error_code']}]"

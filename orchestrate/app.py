@@ -114,14 +114,61 @@ def parse_pipeline_memory(raw: str) -> dict:
     return {str(title): to_mi(value) for title, value in data.items()}
 
 
+def check_options(options: Namespace) -> None:
+    """Reject values that cannot work, before anything is submitted (exit code 2)."""
+    rules = [
+        ("maxThreads", 1, "at least 1"),
+        ("maxRetries", 1, "at least 1: it counts attempts to schedule a workflow, not retries"),
+        ("maxWorkflowRetries", 0, "0 or more"),
+        ("maxMemoryRetries", 0, "0 or more"),
+        ("retryBackoff", 0, "0 or more"),
+        ("memoryStepMi", 0, "0 or more"),
+        ("maxMemoryMi", 0, "0 or more (0 means only the plugin's own maximum applies)"),
+    ]
+    for name, least, text in rules:
+        if getattr(options, name) < least:
+            raise PermanentError(f"--{name} must be {text}, not {getattr(options, name)}")
+    if options.pollInterval < 0:
+        raise PermanentError(f"--pollInterval must be 0 or more, not {options.pollInterval}")
+    if options.timeoutMinutes <= 0:
+        raise PermanentError(f"--timeoutMinutes must be above 0, not {options.timeoutMinutes}")
+    if options.memoryFactor < 1:
+        raise PermanentError(f"--memoryFactor must be 1 or more (it is a multiplier that "
+                             f"raises memory), not {options.memoryFactor}")
+
+
+def check_pipeline_memory(client, pipeline, base_memory: dict) -> None:
+    """Each --pipelineMemory value must be within its plugin's min and max, or CUBE would
+    reject every workflow with HTTP 400 and the run would end with every row failed."""
+    unknown = sorted(set(base_memory) - set(pipeline.pipings))
+    if unknown:
+        raise PermanentError(f"--pipelineMemory names nodes the pipeline does not have: "
+                             f"{unknown}; available: {sorted(pipeline.pipings)}")
+    for title, mi in base_memory.items():
+        plugin_id = pipeline.pipings[title].plugin_id
+        if plugin_id is None:
+            continue
+        limits = client.get_plugin_limits(plugin_id)
+        low, high = limits.get("min_memory_limit"), limits.get("max_memory_limit")
+        if high and mi > high:
+            raise PermanentError(f"--pipelineMemory {title!r}: {mi}Mi is above the plugin's "
+                                 f"maximum of {high}Mi")
+        if low and mi < low:
+            raise PermanentError(f"--pipelineMemory {title!r}: {mi}Mi is below the plugin's "
+                                 f"minimum of {low}Mi")
+
+
 def build_notifier(client, options: Namespace) -> NotificationManager:
+    """Console always; email through pl-notification only if both options are given."""
     mgr = NotificationManager()
     mgr.register_channel(ConsoleChannel())
+    results = ["console"]
     if options.recipients and options.SMTPServer:
         mgr.register_channel(PlNotificationChannel(client, options.SMTPServer))
+        results.append(PlNotificationChannel.name)
     mgr.configure_routing(NotificationEvent.START, ["console"])
-    mgr.configure_routing(NotificationEvent.SUCCESS, ["console", "chris"])
-    mgr.configure_routing(NotificationEvent.ERROR, ["console", "chris"])
+    mgr.configure_routing(NotificationEvent.SUCCESS, results)
+    mgr.configure_routing(NotificationEvent.ERROR, results)
     mgr.configure_routing(NotificationEvent.END, ["console"])
     return mgr
 
@@ -148,6 +195,7 @@ def run_plugin(options: Namespace, inputdir: Path, outputdir: Path, client=None,
     mgr = None
     extra: dict = {}
     try:
+        check_options(options)
         token = options.CUBEtoken or os.environ.get("CHRIS_USER_TOKEN", "")
         prev = options.pluginInstanceID or os.environ.get("CHRIS_PREV_PLG_INST_ID", "")
         if not token or not prev:
@@ -173,10 +221,7 @@ def run_plugin(options: Namespace, inputdir: Path, outputdir: Path, client=None,
                 apply_overrides(copy.deepcopy(pipeline.nodes_info), job.overrides)
             except PermanentError as ex:
                 raise PermanentError(f"row {job.index + 1}: {ex}") from ex
-        unknown = sorted(set(base_memory) - set(pipeline.pipings))
-        if unknown:
-            raise PermanentError(f"--pipelineMemory names nodes the pipeline does not have: "
-                                 f"{unknown}; available: {sorted(pipeline.pipings)}")
+        check_pipeline_memory(client, pipeline, base_memory)
     except (OrchestrateError, ValueError) as ex:
         logger.error(f"setup failed: {ex}")
         if mgr is not None:

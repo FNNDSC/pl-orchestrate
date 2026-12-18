@@ -5,19 +5,21 @@ Two layers:
 1. In-process: ``CubeClient.get_pipeline_def`` memoises the pipeline definition, so it is
    fetched once per run instead of three GETs per CSV row.
 2. Across runs: previous ``run_state.json`` manifests found in the input directory.
-   A record is reused only if its workflow *still exists and is fully finished*; users
-   can delete nodes in ChRIS, so a manifest entry alone is never trusted.
+   A manifest entry is never trusted on its own: users can delete nodes in ChRIS and slow
+   workflows finish after the plugin stopped waiting. The workflow is read, and a row is
+   reused, resumed or run again according to what CUBE reports now (see ``check``).
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 from loguru import logger
 
 from .errors import NotFoundError
-from .state import JobRecord, JobStatus, OK_STATUSES, load_records
+from .state import JobRecord, JobStatus, load_records
 
 WORK_DIR_NAME = "_orchestrate"
 MANIFEST_NAME = "run_state.json"
@@ -44,28 +46,44 @@ class ResultCache:
         a failed row needed), or None."""
         return self._previous.get(key)
 
-    def lookup(self, key: str) -> Optional[JobRecord]:
-        """Return a reusable previous record, or None.
+    def check(self, key: str) -> "CacheDecision":
+        """What to do about a row an earlier run already submitted.
 
-        A transient error while verifying propagates: re-running a finished (and
-        expensive) workflow because of a network blip would be worse than failing the job
-        as retryable.
+        Whatever the earlier record says (succeeded, timed out, left running because the
+        orchestrator was killed, failed after poll errors), the workflow it points to is
+        read once and the answer comes from what CUBE reports now:
+
+        * finished and intact  -> ``reuse``: nothing to run;
+        * still running        -> ``resume``: keep waiting for that workflow (a second one
+          would repeat the PACS retrieve and write into the same feed);
+        * failed, cancelled, partly deleted or gone -> ``run``: submit again.
+
+        A transient error while reading propagates: resubmitting a workflow that may be
+        fine because of a network blip would be worse than failing the row as retryable.
         """
         if not self.enabled:
-            return None
+            return CacheDecision("run")
         rec = self._previous.get(key)
-        if rec is None or rec.status not in OK_STATUSES or rec.workflow_id is None:
-            return None
+        if rec is None or rec.workflow_id is None:
+            return CacheDecision("run")
         try:
             counters = self._client.get_workflow_counters(rec.workflow_id)
         except NotFoundError:
-            logger.info(f"cache miss for {key}: workflow {rec.workflow_id} no longer exists")
-            return None
+            logger.info(f"{key}: workflow {rec.workflow_id} no longer exists; running again")
+            return CacheDecision("run")
         expected = rec.expected_jobs or 1
-        if counters.failed or counters.finished < expected or counters.total < expected:
-            logger.info(f"cache miss for {key}: workflow {rec.workflow_id} is not intact")
-            return None
-        return rec
+        if counters.failed or counters.total < expected:
+            logger.info(f"{key}: workflow {rec.workflow_id} failed or lost nodes; running again")
+            return CacheDecision("run")
+        if counters.finished >= expected:
+            return CacheDecision("reuse", rec)
+        return CacheDecision("resume", rec)
+
+
+@dataclass
+class CacheDecision:
+    action: str                      # "reuse" | "resume" | "run"
+    record: Optional[JobRecord] = None
 
 
 def as_cached(rec: JobRecord, index: int) -> JobRecord:

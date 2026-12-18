@@ -81,9 +81,19 @@ def test_ambiguous_or_missing_pipeline_name_is_permanent():
     c, _ = client(FakeResponse(200, collection()))
     with pytest.raises(PermanentError, match="no pipeline"):
         c.get_pipeline_def("nope")
-    c, _ = client(FakeResponse(200, collection({"id": 1, "name": "a-1"}, {"id": 2, "name": "a-2"})))
+    c, _ = client(FakeResponse(200, collection({"id": 1, "name": "a"}, {"id": 2, "name": "a"})))
     with pytest.raises(PermanentError, match="ambiguous"):
         c.get_pipeline_def("a")
+    c, _ = client(FakeResponse(200, collection({"id": 1, "name": "a-1"}, {"id": 2, "name": "a-2"})))
+    with pytest.raises(PermanentError, match="no pipeline"):    # substring matches are not it
+        c.get_pipeline_def("a")
+
+
+def test_pipeline_and_plugin_names_are_looked_up_exactly_not_by_substring():
+    c, s = client(FakeResponse(200, collection({"id": 1, "name": "pipe"})),
+                  FakeResponse(200, collection()), FakeResponse(200, collection()))
+    c.get_pipeline_def("pipe")
+    assert "name_exact=pipe" in s.calls[0][1] and "name=pipe" not in s.calls[0][1].replace("name_exact=pipe", "")
 
 
 def test_exact_name_wins_over_substring_matches():
@@ -93,14 +103,25 @@ def test_exact_name_wins_over_substring_matches():
     assert c.get_pipeline_def("pipe").id == 1
 
 
-def test_list_workflow_ids_filters_by_anchor_and_tolerates_url_ids():
-    c, _ = client(FakeResponse(200, collection(
-        {"id": 1, "previous_plugin_inst_id": 5},
-        {"id": 2, "previous_plugin_inst_id": 6},
-        {"id": 3, "previous_plugin_inst": "http://cube/api/v1/plugins/instances/5/"},
-        {"id": 4},  # no anchor field at all: kept (see docstring)
+def test_find_workflow_ids_needs_the_exact_title_and_our_anchor():
+    c, session = client(FakeResponse(200, collection(
+        {"title": "PACS-query [orch-aaaaaaaa]", "previous_id": 5, "workflow_id": 1},
+        {"title": "PACS-query [orch-aaaaaaaa]", "previous_id": 6, "workflow_id": 2},   # other anchor
+        {"title": "PACS-query [orch-aaaaaaaa] extra", "previous_id": 5, "workflow_id": 3},  # substring
+        {"title": "pacs-query [orch-aaaaaaaa]", "previous_id": 5, "workflow_id": 4},        # case
+        {"title": "PACS-query [orch-aaaaaaaa]",
+         "previous_id": "http://cube/api/v1/plugins/instances/5/", "workflow_id": "http://cube/api/v1/pipelines/workflows/8/"},
+        {"title": "PACS-query [orch-aaaaaaaa]", "previous_id": 5, "workflow_id": None},   # no workflow
     )))
-    assert c.list_workflow_ids(7, 5) == {1, 3, 4}
+    assert c.find_workflow_ids(5, "PACS-query [orch-aaaaaaaa]") == {1, 8}
+    url = session.calls[0][1]
+    assert "/plugins/instances/search/" in url and "previous_id=5" in url
+
+
+def test_the_posted_workflow_carries_its_title():
+    c, session = client(FakeResponse(200, collection({"id": 3})))
+    c.post_workflow(7, 1, [], "orch-0123abcd")
+    assert session.calls[0][0] == "POST"
 
 
 def test_workflow_counters_totals():
@@ -144,7 +165,41 @@ def test_failed_instances_carry_what_the_diagnosis_needs():
 
 
 def test_create_plugin_instance_posts_to_the_plugin_found_by_name():
-    c, s = client(FakeResponse(200, collection({"id": 42})),
+    c, s = client(FakeResponse(200, collection({"id": 42, "name": "pl-notification", "version": "0.1.0"})),
                   FakeResponse(200, collection({"id": 900})))
     assert c.create_plugin_instance("pl-notification", {"previous_id": 1, "workflowID": 5}) == 900
+    assert "name_exact=pl-notification" in s.calls[0][1]
     assert s.calls[1][0] == "POST" and s.calls[1][1].endswith("/plugins/42/instances/")
+
+
+def test_a_plugin_with_a_similar_name_is_never_used_and_the_newest_version_wins():
+    c, s = client(FakeResponse(200, collection(
+        {"id": 1, "name": "pl-notification-extra", "version": "9.9.9"},
+        {"id": 2, "name": "pl-notification", "version": "0.9.1"},
+        {"id": 3, "name": "pl-notification", "version": "0.10.0"},
+        {"id": 4, "name": "pl-notification", "version": "0.2.0"})),
+        FakeResponse(200, collection({"id": 900})))
+    c.create_plugin_instance("pl-notification", {})
+    assert s.calls[1][1].endswith("/plugins/3/instances/")          # 0.10.0 > 0.9.1
+
+
+def test_a_missing_plugin_or_version_is_a_permanent_error():
+    c, _ = client(FakeResponse(200, collection({"id": 2, "name": "pl-notification", "version": "0.2.0"})))
+    with pytest.raises(PermanentError, match="version '0.1.0'"):
+        c.create_plugin_instance("pl-notification", {}, version="0.1.0")
+
+
+def test_every_jobs_field_counts_so_copying_and_uploading_nodes_are_not_missing():
+    """CUBE returns copying_jobs and uploading_jobs too. Counting only the states listed by
+    hand made a healthy 3-node workflow look as if a node had been deleted."""
+    c, _ = client(FakeResponse(200, collection(
+        {"finished_jobs": 1, "started_jobs": 1, "copying_jobs": 1, "uploading_jobs": 0,
+         "created_jobs": 0, "title": "x", "id": 4})))
+    counters = c.get_workflow_counters(4)
+    assert counters.total == 3 and not counters.failed and counters.finished == 1
+
+
+def test_a_state_this_client_has_never_heard_of_is_still_counted():
+    counters = WorkflowCounters.from_fields({"finished_jobs": 2, "frobnicating_jobs": 1,
+                                             "not_a_counter": 9, "errored_jobs": None})
+    assert counters.total == 3 and counters.other == 1

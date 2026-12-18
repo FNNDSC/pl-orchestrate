@@ -298,7 +298,7 @@ def test_blank_search_cells_do_not_filter_and_patterns_pass_through(tmp_path):
 
 
 def test_a_row_with_every_search_cell_blank_is_refused_not_run_unfiltered(tmp_path):
-    f = tutorial_file(tmp_path, "Search_PatientID,Search_Modality\n1,MR\n,\n")
+    f = tutorial_file(tmp_path, "Search_PatientID,Search_Modality,Folder\n1,MR,a\n,,b\n")
     with pytest.raises(PermanentError, match="line 3: every Search_ column is blank"):
         load_jobs([f], {}, {}, search_param="Q.directive")
 
@@ -330,3 +330,183 @@ def test_without_the_options_search_columns_stay_identity_only(tmp_path):
 def test_a_search_target_must_name_a_piping_and_a_parameter(tmp_path, bad):
     with pytest.raises(PermanentError, match="must look like"):
         load_jobs([tutorial_file(tmp_path)], {}, {}, search_param=bad)
+
+
+# ------------------------------------------------- re-runs resume what is still running
+def old_record(cube, status, script, key="k0", **kw):
+    """A record an earlier run left behind, pointing at a workflow in this state."""
+    cube.workflow_script = [script]
+    wid = cube._create(1, [])
+    return JobRecord(key=key, index=0, status=status, workflow_id=wid, expected_jobs=3, **kw)
+
+
+@pytest.mark.parametrize("status", [JobStatus.TIMED_OUT, JobStatus.RUNNING, JobStatus.FAILED])
+def test_a_workflow_that_is_still_running_is_resumed_not_submitted_again(status):
+    """The orchestrator stopped waiting (timeout), was killed (RUNNING) or gave up after
+    poll errors (FAILED), but the workflow itself is fine. Posting another would repeat
+    the PACS retrieve and write results into the same feed twice."""
+    cube = FakeCube()
+    prev = {"k0": old_record(cube, status, [running(1), running(2), done()])}
+    orch, _ = make(cube, previous=prev)
+    rec = orch.run(jobs()).records[0]
+    assert cube.posts == 0 and len(cube.workflows) == 1
+    assert rec.status is JobStatus.SUCCEEDED and rec.workflow_id == prev["k0"].workflow_id
+    assert "resumed workflow" in rec.message and rec.leaf_node_id == rec.workflow_id * 10
+
+
+def test_a_resumed_workflow_gets_a_fresh_time_budget_and_can_time_out_again():
+    cube = FakeCube()
+    prev = {"k0": old_record(cube, JobStatus.TIMED_OUT, [running(1)])}
+    orch, _ = make(cube, previous=prev, timeout=30)
+    rec = orch.run(jobs()).records[0]
+    assert rec.status is JobStatus.TIMED_OUT and cube.posts == 0
+
+
+def test_a_resumed_workflow_that_then_fails_is_diagnosed_and_recovered_as_usual():
+    cube = FakeCube()
+    prev = {"k0": old_record(cube, JobStatus.TIMED_OUT, [running(1), errored()])}
+    cube.workflow_script = [[done()]]
+    orch, _ = make(cube, previous=prev, max_workflow_attempts=2)
+    rec = orch.run(jobs()).records[0]
+    assert rec.status is JobStatus.SUCCEEDED and cube.posts == 1 and rec.attempts == 2
+
+
+def test_a_timed_out_workflow_that_has_since_finished_is_reused():
+    cube = FakeCube()
+    prev = {"k0": old_record(cube, JobStatus.TIMED_OUT, [done()])}
+    orch, _ = make(cube, previous=prev)
+    rec = orch.run(jobs()).records[0]
+    assert rec.status is JobStatus.CACHED and cube.posts == 0
+    assert rec.leaf_node_id == rec.workflow_id * 10      # the earlier run never learned it
+
+
+@pytest.mark.parametrize("script", [[errored()], [running(1, total=1)]], ids=["failed", "nodes-deleted"])
+def test_a_workflow_that_failed_or_lost_nodes_is_submitted_again(script):
+    cube = FakeCube()
+    prev = {"k0": old_record(cube, JobStatus.TIMED_OUT, script)}
+    cube.workflow_script = [[done()]]
+    orch, _ = make(cube, previous=prev)
+    rec = orch.run(jobs()).records[0]
+    assert rec.status is JobStatus.SUCCEEDED and cube.posts == 1
+    assert rec.workflow_id != prev["k0"].workflow_id
+    assert rec.attempts == 1 and "resumed" not in rec.message   # never waited on the old one
+
+
+def test_force_rerun_still_submits_even_when_a_workflow_is_running():
+    cube = FakeCube()
+    prev = {"k0": old_record(cube, JobStatus.RUNNING, [running(1)])}
+    cube.workflow_script = [[done()]]
+    orch, _ = make(cube, previous=prev)
+    orch._cache.enabled = False
+    assert orch.run(jobs()).records[0].status is JobStatus.SUCCEEDED and cube.posts == 1
+
+
+def test_a_transient_error_while_checking_the_old_workflow_does_not_resubmit():
+    cube = FakeCube()
+    prev = {"k0": old_record(cube, JobStatus.TIMED_OUT, [running(1)])}
+    cube.poll_failures = 99
+    orch, _ = make(cube, previous=prev)
+    rec = orch.run(jobs()).records[0]
+    assert rec.status is JobStatus.FAILED and cube.posts == 0
+
+
+# ------------------------------------------- the cache key follows what the row resolves to
+def write_csv(tmp_path, text="Folder name,Search_PatientID,Dicom path\nf1,P1,/neuro/a\n"):
+    p = tmp_path / "in.csv"
+    p.write_text(text)
+    return p
+
+
+def keys(tmp_path, **kw):
+    return [j.key for j in load_jobs([write_csv(tmp_path)], {}, {"pipeline": "p"}, **kw)]
+
+
+def test_changing_a_mapping_option_changes_the_key(tmp_path):
+    plain = keys(tmp_path)
+    with_search = keys(tmp_path, search_param="PACS-query.PACSdirective")
+    with_map = keys(tmp_path, column_map={"Dicom path": "PACS-retrieve.inputJSONfile"})
+    other_map = keys(tmp_path, column_map={"Dicom path": "PACS-retrieve.other"})
+    assert len({plain[0], with_search[0], with_map[0], other_map[0]}) == 4
+
+
+def test_the_same_options_give_the_same_key_so_caching_still_works(tmp_path):
+    kw = dict(search_param="PACS-query.PACSdirective",
+              column_map={"Dicom path": "PACS-retrieve.inputJSONfile"})
+    assert keys(tmp_path, **kw) == keys(tmp_path, **kw)
+
+
+def test_rerunning_with_the_search_option_that_was_forgotten_is_not_reported_as_cached(tmp_path):
+    cube = FakeCube()
+    first = load_jobs([write_csv(tmp_path)], {}, {"pipeline": "p"})
+    orch, _ = make(cube)
+    summary = orch.run(first)
+    prev = {r.key: r for r in summary.records}
+    second = load_jobs([write_csv(tmp_path)], {}, {"pipeline": "p"},
+                       search_param="PACS-query.PACSdirective")
+    orch2, _ = make(cube, previous=prev)
+    rec = orch2.run(second).records[0]
+    assert rec.status is JobStatus.SUCCEEDED and cube.posts == 2
+
+
+# ----------------------------------------------- typos in the mapping options fail fast
+def header_of(tmp_path, text):
+    return tutorial_file(tmp_path, text)
+
+
+@pytest.mark.parametrize("kwargs,match", [
+    ({"skip_column": "statu"}, "--skipColumn names the column 'statu'"),
+    ({"column_map": {"Dicom pth": "A.b"}}, "--columnMap names the column 'Dicom pth'"),
+    ({"search_param": "Q.directive"}, "no Search_<tag> column"),
+])
+def test_an_option_that_names_a_column_the_file_does_not_have_is_an_error(tmp_path, kwargs, match):
+    f = header_of(tmp_path, "Folder,Dicom path,status\nf1,/a,\n")
+    with pytest.raises(PermanentError, match=match):
+        load_jobs([f], {}, {}, **kwargs)
+
+
+def test_the_error_lists_the_columns_the_file_does_have(tmp_path):
+    f = header_of(tmp_path, "Folder,status\nf1,\n")
+    with pytest.raises(PermanentError, match=r"columns are \['Folder', 'status'\]"):
+        load_jobs([f], {}, {}, skip_column="Status")
+
+
+def test_correct_column_names_still_work_and_a_header_only_file_is_fine(tmp_path):
+    f = header_of(tmp_path, "Folder,Dicom path,status\nf1,/a,\nf2,/b,x\n")
+    jobs = load_jobs([f], {}, {}, column_map={"Dicom path": "A.b"}, skip_column="status")
+    assert [j.overrides for j in jobs] == [{"A": {"b": "/a"}}]
+    empty = header_of(tmp_path, "Folder,status\n")
+    assert load_jobs([empty], {}, {}, skip_column="status") == []
+
+
+def test_blank_rows_are_skipped_with_a_warning_not_run_and_not_an_error(tmp_path):
+    """Copying from a spreadsheet often leaves ',,,' lines at the end (or in the middle)."""
+    from loguru import logger
+    f = header_of(tmp_path, "Folder,Dicom path\nf1,/a\n,\n  ,  \nf2,/b\n,\n")
+    seen = []
+    handle = logger.add(lambda m: seen.append(str(m)), format="{level} {message}")
+    try:
+        jobs = load_jobs([f], {}, {}, column_map={"Dicom path": "A.b"})
+    finally:
+        logger.remove(handle)
+    assert [j.overrides for j in jobs] == [{"A": {"b": "/a"}}, {"A": {"b": "/b"}}]
+    assert [j.index for j in jobs] == [0, 1]
+    assert any(m.startswith("WARNING") and "skipped 3 blank row(s)" in m
+               and "line 3" in m and "line 4" in m and "line 6" in m for m in seen)
+
+
+def test_a_file_with_no_blank_rows_logs_no_warning(tmp_path):
+    from loguru import logger
+    f = header_of(tmp_path, "Folder\nf1\n")
+    seen = []
+    handle = logger.add(lambda m: seen.append(str(m)), format="{level} {message}")
+    try:
+        load_jobs([f], {}, {})
+    finally:
+        logger.remove(handle)
+    assert not any("blank" in m for m in seen)
+
+
+def test_blank_rows_do_not_change_the_keys_of_the_other_rows(tmp_path):
+    a = load_jobs([header_of(tmp_path, "Folder,X\nf1,a\nf2,b\n")], {}, {})
+    b = load_jobs([header_of(tmp_path, "Folder,X\nf1,a\n\n,\nf2,b\n,\n")], {}, {})
+    assert [j.key for j in a] == [j.key for j in b]

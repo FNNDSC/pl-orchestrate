@@ -6,6 +6,7 @@ import pytest
 from orchestrate.app import (EXIT_JOBS_FAILED, EXIT_OK, EXIT_SETUP_FAILED, parser,
                              parse_static_overrides, run_plugin, summary_message)
 from orchestrate.errors import PermanentError
+from orchestrate.pipelines import base_title
 from orchestrate.runner import RunSummary
 from orchestrate.state import JobRecord, JobStatus, load_records
 
@@ -183,7 +184,7 @@ def test_the_tutorial_csv_runs_as_it_is_with_each_rows_own_values(tmp_path):
     assert code == EXIT_OK and len(cube.workflows) == 2        # the marked row never ran
 
     def sent(wid, title):
-        node = next(n for n in cube.workflows[wid]["nodes_info"] if n["title"] == title)
+        node = next(n for n in cube.workflows[wid]["nodes_info"] if base_title(n["title"]) == title)
         return {d["name"]: d["default"] for d in node["plugin_parameter_defaults"]}
     first, second = sorted(cube.workflows)
     assert json.loads(sent(first, "PACS-query")["PACSdirective"]) == {
@@ -219,3 +220,51 @@ def test_a_wrong_node_or_parameter_stops_the_run_before_anything_is_submitted(
     assert run_plugin(opts(**flags), inp, out, client=cube,
                       sleep=lambda s: None) == EXIT_SETUP_FAILED
     assert cube.posts == 0
+
+
+# ------------------------------------------------------------------ numeric options
+@pytest.mark.parametrize("flag,value", [
+    ("maxRetries", 0), ("maxRetries", -1), ("maxThreads", 0), ("maxWorkflowRetries", -1),
+    ("maxMemoryRetries", -1), ("memoryFactor", 0.5), ("retryBackoff", -1),
+    ("memoryStepMi", -1), ("maxMemoryMi", -5), ("pollInterval", -1), ("timeoutMinutes", 0)])
+def test_impossible_numeric_options_are_setup_errors_before_anything_is_submitted(dirs, flag, value):
+    inp, out = dirs
+    cube = FakeCube()
+    assert run_plugin(opts(**{flag: value}), inp, out, client=cube,
+                      sleep=lambda s: None) == EXIT_SETUP_FAILED
+    assert cube.posts == 0
+
+
+def test_the_edge_values_that_do_work_are_accepted(dirs):
+    inp, out = dirs
+    assert run_plugin(opts(maxRetries=1, maxWorkflowRetries=0, maxMemoryRetries=0,
+                           memoryFactor=1, maxMemoryMi=0),
+                      inp, out, client=FakeCube(), sleep=lambda s: None) == EXIT_OK
+
+
+# ------------------------------------------------- --pipelineMemory against the plugin limits
+@pytest.mark.parametrize("memory,ok", [("1Gi", True), ("512Mi", True), ("2Gi", True),
+                                       ("3Gi", False), ("256Mi", False)])
+def test_pipeline_memory_must_fit_the_plugins_limits_before_anything_is_submitted(dirs, memory, ok):
+    inp, out = dirs
+    cube = FakeCube()
+    cube.limits[13] = {"min_memory_limit": 512, "max_memory_limit": 2048}   # verify-registration
+    code = run_plugin(opts(pipelineMemory=json.dumps({"verify-registration": memory})),
+                      inp, out, client=cube, sleep=lambda s: None)
+    assert code == (EXIT_OK if ok else EXIT_SETUP_FAILED)
+    assert (cube.posts > 0) == ok
+
+
+def test_the_pipeline_memory_message_says_which_limit_was_broken(dirs, capsys):
+    inp, out = dirs
+    cube = FakeCube()
+    cube.limits[13] = {"min_memory_limit": 512, "max_memory_limit": 2048}
+    from loguru import logger
+    seen = []
+    handle = logger.add(seen.append, format="{message}")
+    try:
+        run_plugin(opts(pipelineMemory='{"verify-registration": "3Gi"}'), inp, out,
+                   client=cube, sleep=lambda s: None)
+    finally:
+        logger.remove(handle)
+    assert any("3072Mi is above the plugin's maximum of 2048Mi" in str(m) for m in seen)

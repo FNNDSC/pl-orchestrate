@@ -17,9 +17,9 @@ NODES = [
 
 
 PIPINGS = {
-    "PACS-query": PipingInfo(id=1, plugin_id=11, memory_limit_mi=1024),
-    "PACS-retrieve": PipingInfo(id=2, plugin_id=12, memory_limit_mi=1024),
-    "verify-registration": PipingInfo(id=3, plugin_id=13, memory_limit_mi=2048),
+    "PACS-query": PipingInfo(id=1, plugin_id=11, memory_limit_mi=1024, previous_id=None),
+    "PACS-retrieve": PipingInfo(id=2, plugin_id=12, memory_limit_mi=1024, previous_id=1),
+    "verify-registration": PipingInfo(id=3, plugin_id=13, memory_limit_mi=2048, previous_id=2),
 }
 DEFAULT_FAILED = [{"id": 9, "title": "PACS-retrieve", "status": "finishedWithError",
                    "error_code": "CODE01"}]
@@ -43,6 +43,11 @@ def done(n=3):
 
 def running(finished=1, total=3):
     return WorkflowCounters(finished=finished, started=total - finished)
+
+
+def copying(finished=1, total=3):
+    """A node CUBE counts as copying or uploading, which no named state covers."""
+    return WorkflowCounters(finished=finished, started=1, other=total - finished - 1)
 
 
 def errored(n=3):
@@ -86,23 +91,31 @@ class FakeCube:
             raise PermanentError(f"no pipeline named {name!r}")
         return self.pipeline
 
-    def list_workflow_ids(self, pipeline_id, previous_id):
+    def find_workflow_ids(self, previous_id, title):
+        """What the real client returns: workflows whose first node sits under
+        ``previous_id`` with exactly this title. Like CUBE, the workflows of every user and
+        every feed exist side by side; only the title and the anchor tell them apart."""
         with self.lock:
             if self.list_failures:
                 self.list_failures -= 1
                 raise TransientError("list failed")
             return {i for i, w in self.workflows.items()
-                    if w["anchor"] == previous_id and i not in self.deleted}
+                    if w["anchor"] == previous_id and w["root_title"] == title
+                    and i not in self.deleted}
 
-    def _create(self, previous_id, nodes_info):
+    def _create(self, previous_id, nodes_info, root_title=None):
         self._next_id += 1
         script = self.workflow_script.pop(0) if self.workflow_script else [done()]
         failed = self.failure_script.pop(0) if self.failure_script else DEFAULT_FAILED
+        if root_title is None:   # the first node's instance title, as sent in nodes_info
+            root_title = next((n["title"] for n in nodes_info
+                               if n.get("previous_piping_id", 0) is None), "")
         self.workflows[self._next_id] = {"anchor": previous_id, "script": list(script),
-                                         "nodes_info": nodes_info, "failed": failed}
+                                         "nodes_info": nodes_info, "failed": failed,
+                                         "root_title": root_title}
         return self._next_id
 
-    def post_workflow(self, pipeline_id, previous_id, nodes_info):
+    def post_workflow(self, pipeline_id, previous_id, nodes_info, title=""):
         with self.lock:
             self.posts += 1
             action = self.post_script.pop(0) if self.post_script else "ok"

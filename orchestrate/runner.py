@@ -43,7 +43,7 @@ from .diagnosis import Cause, Diagnosis
 from .errors import OrchestrateError, TransientError
 from .memory import next_memory
 from .monitor import Outcome, wait_for_workflow
-from .pipelines import apply_overrides, apply_resources
+from .pipelines import apply_overrides, apply_resources, base_title
 from .rows import Job
 from .state import JobRecord, JobStatus, OK_STATUSES, RunState
 from .submit import WorkflowSubmitter, exponential_backoff
@@ -133,29 +133,39 @@ class Orchestrator:
             return self._fail(rec, ex)
 
     def _process(self, job: Job, rec: JobRecord) -> JobRecord:
-        hit = self._cache.lookup(job.key)
-        if hit is not None:
-            cached = as_cached(hit, job.index)
+        decision = self._cache.check(job.key)
+        if decision.action == "reuse":
+            cached = as_cached(decision.record, job.index)
+            if cached.leaf_node_id is None:   # an earlier run stopped waiting before it knew
+                cached.leaf_node_id = self._client.get_leaf_node(cached.workflow_id)
             self._state.update(cached)
             logger.info(f"job {job.index}: cached (workflow {cached.workflow_id})")
             return cached
+        resume_id = decision.record.workflow_id if decision.action == "resume" else None
 
         pipeline = self._client.get_pipeline_def(self._cfg.pipeline_name)
         rec.expected_jobs = pipeline.total_pipings
-        memory = self._starting_memory(job.key)
+        memory = self._starting_memory(job.key, pipeline)
         notes: list[str] = []
         ordinary_failures = memory_raises = 0
 
         while True:
             rec.attempts += 1
-            nodes_info = apply_overrides(pipeline.fresh_nodes_info(), job.overrides)
-            apply_resources(nodes_info, memory, pipeline.pipings)
             rec.resources = dict(memory)
-            rec.workflow_id = self._submitter.submit(
-                pipeline, self._cfg.previous_id, nodes_info)
+            if resume_id is not None:
+                # An earlier run's workflow is still going: keep waiting for it, with a
+                # fresh time budget, instead of starting the same analysis twice.
+                rec.workflow_id, resume_id = resume_id, None
+                notes.append(f"resumed workflow {rec.workflow_id} from an earlier run")
+                logger.info(f"job {job.index}: resuming workflow {rec.workflow_id}")
+            else:
+                nodes_info = apply_overrides(pipeline.fresh_nodes_info(), job.overrides)
+                apply_resources(nodes_info, memory, pipeline.pipings)
+                rec.workflow_id = self._submitter.submit(
+                    pipeline, self._cfg.previous_id, nodes_info)
+                logger.info(f"job {job.index}: workflow {rec.workflow_id} (attempt {rec.attempts})")
             rec.status = JobStatus.RUNNING
             self._state.update(rec)
-            logger.info(f"job {job.index}: workflow {rec.workflow_id} (attempt {rec.attempts})")
 
             result = wait_for_workflow(
                 self._client, rec.workflow_id, pipeline.total_pipings,
@@ -195,13 +205,25 @@ class Orchestrator:
             return self._finish(rec, JobStatus.FAILED, rec.error_class, rec.message)
 
     # ------------------------------------------------------------------ memory
-    def _starting_memory(self, key: str) -> dict[str, int]:
-        """Static settings, raised to whatever an earlier run of this row ended up needing."""
+    def _starting_memory(self, key: str, pipeline) -> dict[str, int]:
+        """Static settings, raised to whatever an earlier run of this row ended up needing.
+
+        What an earlier run needed is clamped to today's ceilings (--maxMemoryMi and the
+        plugin's maximum): they may have been lowered since, and CUBE rejects a workflow
+        asking for more than a plugin allows, which would fail every such row.
+        """
         memory = dict(self._cfg.base_memory_mi)
         earlier = self._cache.previous(key)
         if earlier is not None:
             for title, mi in (earlier.resources or {}).items():
-                memory[title] = max(memory.get(title, 0), int(mi))
+                info = pipeline.pipings.get(title)
+                cap = self._memory_cap(info.plugin_id) if info is not None else None
+                wanted = int(mi)
+                if cap and wanted > cap:
+                    logger.warning(f"{key}: an earlier run needed {wanted}Mi for {title!r}, "
+                                   f"limited to {cap}Mi")
+                    wanted = cap
+                memory[title] = max(memory.get(title, 0), wanted)
         return memory
 
     def _raise_memory(self, pipeline, diagnosis: Diagnosis, memory: dict[str, int],
@@ -212,7 +234,7 @@ class Orchestrator:
         When the retry budget is spent the raised value is still stored in ``memory`` (just
         not used): the record keeps it so the next run starts where this one would have gone
         next instead of failing at the same size again."""
-        title = diagnosis.node_title
+        title = base_title(diagnosis.node_title)   # the first node carries a submission tag
         info = pipeline.pipings.get(title)
         if info is None:
             return f"cannot map failed node {title!r} to a pipeline node"

@@ -36,7 +36,7 @@ reads the same CSV layout as the
 | **Catch** | Errors are typed: *transient* (timeouts, 5xx, 429) or *permanent* (401/403, unknown pipeline, bad CSV). A bad row fails that row, never the whole run. |
 | **Retry** | A scheduling request that times out is retried with backoff **without ever creating a duplicate workflow**. A workflow that ran and failed is resubmitted `--maxWorkflowRetries` times. A job that is merely slow is reported as timed out, never resubmitted. |
 | **Fix memory** | A failed workflow is diagnosed. If a node was killed for lack of memory, only that node's memory is raised and the workflow is run again automatically. |
-| **Cache** | Successful rows are recorded in a manifest. A re-run skips them while their workflow still exists and is complete. |
+| **Cache** | Every row is recorded in a manifest. A re-run skips rows whose workflow finished, keeps waiting for ones still running, and submits only the rest. |
 | **Notify** | Optional email summary when the run ends. Row contents (patient identifiers, paths) are never emailed. |
 
 ### How a row travels
@@ -165,6 +165,8 @@ orchestrate --pipelineName "<pipeline run once per row>" \
 | `--columnMap` | Sends columns whose header cannot carry a target, such as `Dicom path`, to a `<node title>.<parameter>`. |
 | `--skipColumn` | Skips every row that has anything in this column. The tutorial uses `status`: put any character there to skip a row, clear it to include the row again. |
 
+The columns these options name must exist in the file's header. A misspelled `--skipColumn`, a `--columnMap` column that is not there, or `--searchParam` on a file without `Search_` columns stops the run during setup and lists the columns the file has. A row with every cell empty, such as the `,,,` lines a spreadsheet often leaves at the end, is skipped with a warning that gives its line number; it does not stop the run and it does not run the pipeline with its defaults.
+
 `PACS-query.PACSdirective`, `PACS-retrieve.dicomPath` and `Convert.outputPath` in these examples must be replaced
 with your pipeline's real node titles and parameter names. If a name is wrong, the run stops in setup and lists
 the valid ones. Date values follow the tutorial: `YYYYMMDD`, and `*pattern*` only for study and series
@@ -208,16 +210,16 @@ Every option has a default except `--pipelineName`. Run `orchestrate --help` for
 
 | Option | Default | Details |
 |---|---|---|
-| `--maxThreads` | `4` | Workflows monitored in parallel. Scheduling itself is serialised, which is what keeps retries from duplicating workflows. |
+| `--maxThreads` | `4` | Workflows scheduled and monitored in parallel. |
 | `--pollInterval` | `20` | Seconds between checks of a workflow. |
-| `--timeoutMinutes` | `360` | How long to wait for one job. A job still running then is marked `TIMED_OUT` and is **not** resubmitted. |
+| `--timeoutMinutes` | `360` | How long to wait for one job. A job still running then is marked `TIMED_OUT` and is **not** resubmitted; a re-run waits for it again with a fresh limit. |
 | `--failFast` | off | Stop starting new rows after the first failure. Rows not started are `NOT_RUN`. |
 
 ### Retrying
 
 | Option | Default | Details |
 |---|---|---|
-| `--maxRetries` | `4` | Attempts to schedule one workflow when the request fails transiently (timeout, 5xx, 429). |
+| `--maxRetries` | `4` | Attempts to schedule one workflow when the request fails transiently (timeout, 5xx, 429). At least 1: it counts attempts, not retries. |
 | `--retryBackoff` | `2.0` | Base wait in seconds; it grows with each attempt, with jitter. |
 | `--maxWorkflowRetries` | `1` | Times to resubmit a workflow that ran and failed for a reason other than memory. |
 
@@ -225,11 +227,11 @@ Every option has a default except `--pipelineName`. Run `orchestrate --help` for
 
 | Option | Default | Details |
 |---|---|---|
-| `--pipelineMemory` | none | JSON `{"<node title>": "3Gi"}`: memory to give those nodes from the first attempt. Accepts MiB numbers, `512Mi`, `2Gi`. It must not exceed the plugin's maximum, or CUBE rejects the workflow. |
+| `--pipelineMemory` | none | JSON `{"<node title>": "3Gi"}`: memory to give those nodes from the first attempt. Accepts MiB numbers, `512Mi`, `2Gi`. Each value is checked against its plugin's minimum and maximum before anything is submitted; a value outside them stops the run (exit code 2) instead of failing every row. |
 | `--maxMemoryRetries` | `2` | Times to raise a node's memory after an out-of-memory failure. Counted separately from `--maxWorkflowRetries`. |
 | `--memoryFactor` | `1.5` | Multiplier per raise. |
 | `--memoryStepMi` | `512` | Least MiB added per raise. A raise is the larger of factor and step, rounded up to 256 MiB. |
-| `--maxMemoryMi` | `0` | Your own ceiling in MiB. `0` means only the plugin's own maximum applies. |
+| `--maxMemoryMi` | `0` | Your own ceiling in MiB for raised memory, and for the memory a row remembers from an earlier run. `0` means only the plugin's own maximum applies. |
 
 ### Cache
 
@@ -310,7 +312,7 @@ run can find it.
 | `SUCCEEDED` | The workflow finished with every node successful. |
 | `CACHED` | An earlier run already succeeded and its workflow still exists; nothing was submitted. |
 | `FAILED` | Could not be scheduled, or ran and failed after all retries. `error_class` says why (for example `OUT_OF_MEMORY`, `INFRASTRUCTURE`, `APPLICATION_ERROR`) and `message` gives details without log text. |
-| `TIMED_OUT` | Still running when the time limit was reached. It is left running in CUBE and not resubmitted. |
+| `TIMED_OUT` | Still running when the time limit was reached. It is left running in CUBE and not resubmitted. A re-run picks it up again. |
 | `NOT_RUN` | Never started because of `--failFast`. |
 
 **Exit codes**
@@ -329,21 +331,33 @@ Containers are short-lived, so the manifest lives in the plugin's output. To res
 
 1. Add `pl-orchestrate` again **as a child of the previous orchestrate node**, with the same options.
 2. The child receives the parent's output: the CSV and the manifest.
-3. Rows that already succeeded are `CACHED`. Only the others run.
+3. For every row the earlier workflow is read once and what CUBE reports now decides:
 
-A row counts as the same row when the pipeline name, the shared settings and **every cell of the row** are
-unchanged. Edit any cell and that row runs again. A cached row is trusted only while its workflow still exists and
-is fully finished. If someone deleted it in CUBE, it runs again.
+| The earlier workflow is | The re-run |
+|---|---|
+| finished and intact (even if the earlier run had timed out waiting for it) | marks the row `CACHED`; nothing is submitted |
+| still running (the earlier run timed out, was killed or lost contact) | keeps waiting for **that** workflow, with a fresh `--timeoutMinutes`; no second one is started |
+| failed, cancelled, partly deleted or gone | submits the row again |
+
+Submitting a second workflow for one that is merely slow would repeat the PACS retrieve and write results into
+the same feed twice, which is why running workflows are resumed.
+
+A row counts as the same row when the pipeline name, the shared settings, **every cell of the row** and the
+values it resolves to are unchanged. Edit any cell, or change `--searchParam`, `--columnMap` or a shared setting
+that reaches the row, and that row runs again. A manifest entry is never trusted on its own: the workflow it points
+to is always read first.
 
 The memory a row needed is kept in the manifest, so a re-run starts from it instead of failing at the old size
-again. `--forceRerun` ignores the manifest.
+again, limited to today's `--maxMemoryMi` and the plugin's maximum. `--forceRerun` ignores the manifest.
 
 ## Failures and recovery
 
 **Scheduling fails (timeout, 5xx, 429).** The request is retried with backoff up to `--maxRetries` times. A
-timed-out request may have succeeded, so before sending it again the plugin looks for workflows that appeared in
-the meantime and uses them instead of creating a second one. If it cannot tell, it stops for that row rather than
-risk a duplicate.
+timed-out request may have succeeded, so before sending it again the plugin searches for it. Every submission gives
+the first node of its workflow a title that is unique to it (for example `PACS-query [orch-1a2b3c4d]`), and the
+search looks only under the plugin's own node for exactly that title. If it is found, that workflow is used instead
+of creating a second one; workflows of other users, other feeds or other runs can never be mistaken for it. If the
+plugin cannot tell, it stops for that row rather than risk a duplicate.
 
 **A workflow ran and failed.** The failed nodes are read to find out why:
 
@@ -352,9 +366,14 @@ risk a duplicate.
 | **Out of memory** | The failing node's memory is raised and the workflow is submitted again straight away, up to `--maxMemoryRetries` times. |
 | Timeout, infrastructure problem, application error, or unknown | Memory is never changed. The workflow is retried after a backoff, up to `--maxWorkflowRetries` times. |
 
-Memory is recognised from the signal the runtime leaves in the job's logs (`OOMKilled` on Kubernetes and Docker,
-exit code 137 on Swarm, `MemoryError`, `bad_alloc`, "cannot allocate memory"). Cancelled nodes are what CUBE does
-to the children of a failed node, so they are never treated as the cause.
+Memory is recognised from the signal in the job's logs: `OOMKilled`, `MemoryError`, `bad_alloc`, "cannot allocate
+memory", or an exit code 137 message. Cancelled nodes are what CUBE does to the children of a failed node, so they
+are never treated as the cause.
+
+**Kubernetes only, for now.** CUBE keeps only the job status and the last part of the job's logs, and pman's
+Kubernetes manager is the one that appends `OOMKilled` to those logs. The Docker and Swarm managers do not put the
+signal anywhere CUBE keeps it, so on those compute environments (for example a laptop running miniChRIS) a memory
+kill is classed as an application error and memory is **not** raised. Test memory recovery on a Kubernetes cluster.
 
 A raise is the larger of `--memoryFactor` times the current memory and `--memoryStepMi` more, rounded up to
 256 MiB, and capped by `--maxMemoryMi` and by the plugin's own maximum. If the node is already at the maximum, or
@@ -362,7 +381,7 @@ the retries are used up, the row fails as `OUT_OF_MEMORY` and the message says w
 recorded, never a log line, because the logs of an imaging job can contain patient data.
 
 **A job is slow.** It is reported as `TIMED_OUT` and left alone. Waiting is the only safe choice; resubmitting
-could run the same analysis twice.
+could run the same analysis twice. A re-run resumes waiting for it (see above).
 
 ## Notifications
 
@@ -398,7 +417,7 @@ orchestrate/
   cube_client.py    the single CUBE client; reads are retried, writes are not
   pipelines.py      nodes_info building and strict overrides
   state.py cache.py the manifest, per-row records, cache lookup
-  notifications.py  notification manager (from pl-dyanon)
+  notifications.py  events, the console channel and the routing manager
   channels.py       the email channel through pl-notification
 tests/              pytest suite with a fake CUBE (tests/fakes.py)
 ```
@@ -406,7 +425,7 @@ tests/              pytest suite with a fake CUBE (tests/fakes.py)
 **Why a package, not one file.** The code is split by job so each part can be tested without ChRIS. Only
 `cli.py` needs `chris_plugin`; everything else is plain Python.
 
-**Tests.** `pytest` runs about 130 tests against a fake CUBE, with no network and no Docker. They cover CSV parsing,
+**Tests.** `pytest` runs about 190 tests against a fake CUBE, with no network and no Docker. They cover CSV parsing,
 idempotent submission, the retry rules, the memory raise (including where it must stop), caching and re-runs,
 the notification text, and a smoke test of the command line. When you change behaviour, add a test that fails
 without the change.
@@ -458,6 +477,10 @@ The package must contain exactly one `@chris_plugin` entry point. A second one m
 | **A tab-separated file looks like one column** | The delimiter is detected from the header line. Make sure the header line contains the separators. Re-save the file from your spreadsheet as CSV. |
 | **`not valid UTF-8`** | A pasted character such as a smart quote or a symbol from Word or email. Open the file in a plain text editor, fix it and save as UTF-8. The message gives the byte offset. |
 | **`wrong number of columns`** | An unquoted comma inside a cell, or a missing field. The message gives the line. |
+| **`names the column ..., which is not in its header`** | `--skipColumn` or `--columnMap` names a column the file does not have, usually a typo or different capitalisation. The message lists the columns it does have. |
+| **`skipped N blank row(s)` in the log** | Rows with every cell empty, usually left by a spreadsheet, were ignored. The log gives their line numbers. If you did not expect blank rows, check the file. |
+| **`must be at least 1` and similar** | A numeric option has a value that cannot work, such as `--maxRetries 0` or `--memoryFactor 0.5`. Nothing was submitted. |
+| **`... is above the plugin's maximum`** | A `--pipelineMemory` value is outside what its plugin allows. Nothing was submitted. |
 | **`every Search_ column is blank`** | A row would query without any filter. Fill at least one search column or mark the row in the skip column. |
 | **`Connection timed out` while scheduling** | Usually transient. The plugin retries on its own. If rows still fail, run it again as a child of the previous node; finished rows are cached. |
 | **Permission errors, or no output files** | The destination folders (for example `Dicom path`) must be world-writable under `/neuro`, otherwise the pipeline cannot push data there. |
