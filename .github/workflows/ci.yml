@@ -19,7 +19,6 @@ on:
 jobs:
   test:
     name: Unit tests
-    if: false  # delete this line to enable automatic testing
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -31,18 +30,17 @@ jobs:
           context: .
           load: true
           push: false
-          tags: "localhost/local/app:dev"
+          tags: "localhost/local/pl-orchestrate:dev"
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Run pytest
         run: |
-          docker run -v "$GITHUB_WORKSPACE:/app:ro" -w /app localhost/local/app:dev \
+          docker run -v "$GITHUB_WORKSPACE:/app:ro" -w /app localhost/local/pl-orchestrate:dev \
             pytest -o cache_dir=/tmp/pytest
 
   build:
     name: Build
-    if: false  # delete this line and uncomment the line below to enable automatic builds
-    # if: github.event_name == 'push' || github.event_name == 'release'
+    if: github.event_name == 'push' || github.event_name == 'release'
     # needs: [ test ]  # uncomment to require passing tests
     runs-on: ubuntu-24.04
 
