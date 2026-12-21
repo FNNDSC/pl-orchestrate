@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import json
 import os
-import shutil
 import time
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser, Namespace
 from pathlib import Path
@@ -13,7 +12,7 @@ from pathlib import Path
 from loguru import logger
 
 from . import __version__
-from .cache import MANIFEST_NAME, WORK_DIR_NAME, ResultCache, load_previous
+from .cache import MANIFEST_NAME, WORK_DIR_NAME, ResultCache
 from .channels import PlNotificationChannel
 from .cube_client import CubeClient
 from .diagnoser import InlineDiagnoser
@@ -230,14 +229,8 @@ def run_plugin(options: Namespace, inputdir: Path, outputdir: Path, client=None,
                                            ex, extra=extra))
         return EXIT_SETUP_FAILED
 
-    for src in files:  # carry inputs forward so a child run can find the CSV again
-        dest = outputdir / src.relative_to(inputdir)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
-
-    previous = load_previous(inputdir)
-    state = RunState(work / MANIFEST_NAME, records=previous)
-    cache = ResultCache(previous, client, enabled=not options.forceRerun)
+    state = RunState(work / MANIFEST_NAME)   # this run's record; earlier work is read from CUBE
+    cache = ResultCache(client, previous_id, enabled=not options.forceRerun)
     cfg = RunnerConfig(
         pipeline_name=options.pipelineName, previous_id=previous_id,
         max_threads=options.maxThreads, max_submit_attempts=options.maxRetries,

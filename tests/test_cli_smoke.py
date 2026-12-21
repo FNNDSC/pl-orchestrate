@@ -111,3 +111,34 @@ def test_cli_end_to_end_survives_a_post_that_failed_after_creating_the_workflow(
     results = (out / "_orchestrate" / "results.csv").read_text()
     assert results.count("SUCCEEDED") == 2
     assert (out / "_orchestrate" / "terminal.log").exists()
+
+
+def test_cli_second_run_on_the_same_node_finds_the_first_runs_workflows_in_cube(tmp_path):
+    """Nothing is carried between runs in files: the second run has a fresh output folder and
+    reads the first run's workflows from CUBE by the title of their first node."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    server.state = {"lock": threading.Lock(), "workflows": {}, "posts": 0, "polls": {}}
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    inp = tmp_path / "in"
+    inp.mkdir()
+    (inp / "jobs.csv").write_text("name,PACS-query.PACSdirective\na,x\nb,y\n")
+
+    def run(out):
+        out.mkdir()
+        return subprocess.run(
+            [sys.executable, "-m", "orchestrate.cli",
+             "--CUBEurl", f"http://127.0.0.1:{server.server_port}/api/v1/",
+             "--CUBEtoken", "t", "--pluginInstanceID", "1", "--pipelineName", "good-pipeline",
+             "--pollInterval", "0.05", "--retryBackoff", "0.01", "--maxThreads", "1",
+             str(inp), str(out)],
+            capture_output=True, text=True, timeout=60)
+    try:
+        first = run(tmp_path / "out1")
+        second = run(tmp_path / "out2")
+    finally:
+        server.shutdown()
+    assert first.returncode == 0 and second.returncode == 0, second.stderr[-2000:]
+    assert server.state["posts"] == 2                       # the second run submitted nothing
+    results = (tmp_path / "out2" / "_orchestrate" / "results.csv").read_text()
+    assert results.count("CACHED") == 2
+    assert all(" [orch-" in t for t in server.state["workflows"].values())

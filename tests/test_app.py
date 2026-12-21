@@ -30,11 +30,11 @@ def dirs(tmp_path):
     return inp, out
 
 
-def test_end_to_end_success_writes_manifest_results_and_input_copy(dirs):
+def test_end_to_end_success_writes_manifest_and_results(dirs):
     inp, out = dirs
     cube = FakeCube()
     assert run_plugin(opts(), inp, out, client=cube, sleep=lambda s: None) == EXIT_OK
-    assert (out / "jobs.csv").exists()                       # carried forward for child runs
+    assert not (out / "jobs.csv").exists()     # the input is not copied: re-runs read CUBE, not files
     assert len(load_records(out / "_orchestrate" / "run_state.json")) == 2
     assert (out / "_orchestrate" / "results.csv").read_text().count("SUCCEEDED") == 2
 
@@ -48,7 +48,10 @@ def test_failed_job_gives_nonzero_exit_but_still_writes_everything(dirs):
     assert "FAILED" in text and "SUCCEEDED" in text
 
 
-def test_rerun_as_child_node_retries_only_what_failed(dirs, tmp_path):
+def test_rerun_on_the_same_data_node_retries_only_what_failed(dirs, tmp_path):
+    """The documented re-run: add orchestrate again to the same data node. Everything it
+    needs is found in CUBE, so it does not matter that the first run finished with an error
+    (which makes CUBE cancel any child of that node)."""
     inp, out = dirs
     cube = FakeCube(workflow_script=[[errored()], [done()]])
     assert run_plugin(opts(maxWorkflowRetries=0), inp, out, client=cube,
@@ -56,20 +59,30 @@ def test_rerun_as_child_node_retries_only_what_failed(dirs, tmp_path):
     posts_after_first = cube.posts
     out2 = tmp_path / "out2"
     out2.mkdir()
-    # the child's input is the parent's output: it holds the CSV copy and the manifest
-    assert run_plugin(opts(), out, out2, client=cube, sleep=lambda s: None) == EXIT_OK
+    assert run_plugin(opts(), inp, out2, client=cube, sleep=lambda s: None) == EXIT_OK
     assert cube.posts == posts_after_first + 1               # only the failed row reran
     text = (out2 / "_orchestrate" / "results.csv").read_text()
     assert "CACHED" in text and "SUCCEEDED" in text
 
 
-def test_force_rerun_ignores_the_manifest(dirs, tmp_path):
+def test_a_rerun_attached_to_another_node_does_not_find_earlier_work(dirs, tmp_path):
     inp, out = dirs
     cube = FakeCube()
     run_plugin(opts(), inp, out, client=cube, sleep=lambda s: None)
     out2 = tmp_path / "out2"
     out2.mkdir()
-    run_plugin(opts(forceRerun=True), out, out2, client=cube, sleep=lambda s: None)
+    assert run_plugin(opts(pluginInstanceID=2), inp, out2, client=cube,
+                      sleep=lambda s: None) == EXIT_OK
+    assert cube.posts == 4
+
+
+def test_force_rerun_ignores_what_finished(dirs, tmp_path):
+    inp, out = dirs
+    cube = FakeCube()
+    run_plugin(opts(), inp, out, client=cube, sleep=lambda s: None)
+    out2 = tmp_path / "out2"
+    out2.mkdir()
+    run_plugin(opts(forceRerun=True), inp, out2, client=cube, sleep=lambda s: None)
     assert cube.posts == 4
 
 
@@ -142,7 +155,7 @@ def test_memory_options_reach_the_runner(dirs):
     assert first_posted_memory(cube, 102)["verify-registration"] == 5000   # 6144 capped at 5000
 
 
-def test_a_failed_row_remembers_its_memory_for_the_next_run(dirs, tmp_path):
+def test_a_failed_row_starts_from_what_its_failure_taught_in_the_next_run(dirs, tmp_path):
     inp, out = dirs
     cube = oom_cube(2048, 3072)           # row 0 needs two raises; with one allowed it fails
     code = run_plugin(opts(maxMemoryRetries=1, maxThreads=1),
@@ -152,7 +165,7 @@ def test_a_failed_row_remembers_its_memory_for_the_next_run(dirs, tmp_path):
     posts_before = set(cube.workflows)
     out2 = tmp_path / "out2"
     out2.mkdir()
-    assert run_plugin(opts(maxThreads=1), out, out2, client=cube,
+    assert run_plugin(opts(maxThreads=1), inp, out2, client=cube,
                       sleep=lambda s: None) == EXIT_OK
     new = sorted(set(cube.workflows) - posts_before)
     assert first_posted_memory(cube, new[0])["verify-registration"] == 4608   # above the failure

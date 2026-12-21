@@ -12,8 +12,7 @@ with two deliberate differences:
 from __future__ import annotations
 
 import re
-import uuid
-from typing import Any
+from typing import Any, Optional
 
 from .errors import PermanentError
 
@@ -86,30 +85,58 @@ def apply_overrides(nodes_info: list[dict], overrides: dict[str, dict[str, Any]]
 
 
 # ---------------------------------------------------------------------- finding our workflow
-# A timed-out POST may or may not have created a workflow. To find out without ever
-# mistaking someone else's workflow for ours, each submission gives the first node of the
-# workflow an instance title that nobody else will use, and the submitter later searches
-# for exactly that title under its own anchor.
-_TAG_RE = re.compile(r" \[orch-[0-9a-f]{8}\]$")
+# The first node of every workflow this plugin submits gets an instance title that says
+# which CSV row and which attempt it is: ``PACS-query [orch-<row key>.a<attempt>]``.
+# CUBE keeps that title, so the plugin can find its own earlier work in CUBE itself:
+#
+# * after a timed-out POST: is there a workflow with exactly this title under our anchor?
+#   (then the POST did land; adopt it instead of posting again);
+# * on a re-run: which attempts exist for this row, and in what state are they?
+#   (then reuse, resume or submit the next attempt).
+#
+# Nothing has to be carried from one run to the next in files, so a re-run does not depend
+# on the earlier orchestrate node: CUBE cancels every child of a node that finished with an
+# error, which is exactly the node a re-run is needed after.
+_TAG_RE = re.compile(r" \[orch-(?P<key>[0-9a-f]{16}(?:-\d+)?)\.a(?P<attempt>\d+)\]$")
 MAX_TITLE = 100   # CUBE's limit for a plugin instance title
 
 
-def new_tag() -> str:
-    return f"orch-{uuid.uuid4().hex[:8]}"
+def tag_text(key: str, attempt: int) -> str:
+    return f"orch-{key}.a{attempt}"
 
 
-def tagged_title(piping_title: str, tag: str) -> str:
-    """``"PACS-query"`` -> ``"PACS-query [orch-1a2b3c4d]"``."""
-    suffix = f" [{tag}]"
+def tagged_title(piping_title: str, key: str, attempt: int) -> str:
+    """``"PACS-query"`` -> ``"PACS-query [orch-1a2b3c4d5e6f7a8b.a1]"``.
+
+    A piping title too long for CUBE's limit is cut; ``resolve_piping_title`` maps it back.
+    """
+    suffix = f" [{tag_text(key, attempt)}]"
     return piping_title[: MAX_TITLE - len(suffix)] + suffix
 
 
+def parse_tag(instance_title: str) -> Optional[tuple[str, int]]:
+    """``(row key, attempt)`` of a title made by ``tagged_title``, else None."""
+    m = _TAG_RE.search(instance_title or "")
+    return (m.group("key"), int(m.group("attempt"))) if m else None
+
+
 def base_title(instance_title: str) -> str:
-    """Undo ``tagged_title``: the piping title an instance title stands for."""
+    """Undo ``tagged_title``: the (possibly cut) piping title an instance title stands for."""
     return _TAG_RE.sub("", instance_title or "")
 
 
-def tag_first_node(nodes_info: list[dict], pipings: dict, tag: str) -> tuple[list[dict], str]:
+def resolve_piping_title(instance_title: str, pipings: dict) -> Optional[str]:
+    """The pipeline node an instance title stands for, even when its title was cut to make
+    room for the tag. None when it matches no node, or more than one."""
+    base = base_title(instance_title)
+    if base in pipings:
+        return base
+    cut = [t for t in pipings if base and t.startswith(base)]
+    return cut[0] if len(cut) == 1 else None
+
+
+def tag_first_node(nodes_info: list[dict], pipings: dict, key: str,
+                   attempt: int) -> tuple[list[dict], str]:
     """Copy ``nodes_info`` with the pipeline's first node retitled by ``tagged_title``.
 
     Returns the copy and the exact title to search for. The first node is added (with no
@@ -132,5 +159,5 @@ def tag_first_node(nodes_info: list[dict], pipings: dict, tag: str) -> tuple[lis
             node = {"piping_id": pipings[title].id, "title": title,
                     "plugin_parameter_defaults": []}
             nodes.append(node)
-    node["title"] = tagged_title(node["title"], tag)
+    node["title"] = tagged_title(node["title"], key, attempt)
     return nodes, node["title"]

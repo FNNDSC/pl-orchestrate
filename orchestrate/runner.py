@@ -2,12 +2,14 @@
 
 Per-job life cycle::
 
-    cache hit? --yes--> CACHED
-        |no
+    earlier attempt in CUBE? finished --> CACHED     (read from CUBE by the title of the
+        |     still running --> resume it              workflow's first node, see cache.py)
+        |     failed/none
         v
-    submit (idempotent, retries transient POST failures)      memory: static settings,
-        |-- PermanentError ----------------------------> FAILED     plus whatever an earlier
-        |-- TransientError after all attempts ---------> FAILED     run learned this row needs
+    submit (idempotent, retries transient POST failures)      memory: static settings, plus
+        |-- PermanentError ----------------------------> FAILED     what an earlier failed
+        |-- TransientError after all attempts ---------> FAILED     workflow of the row
+        v                                                           ran out of
         v
     monitor
         |-- SUCCEEDED ---------------------------------> SUCCEEDED
@@ -37,13 +39,13 @@ from typing import Callable, Optional
 
 from loguru import logger
 
-from .cache import ResultCache, as_cached
+from .cache import ResultCache
 from .diagnoser import InlineDiagnoser
 from .diagnosis import Cause, Diagnosis
 from .errors import OrchestrateError, TransientError
 from .memory import next_memory
 from .monitor import Outcome, wait_for_workflow
-from .pipelines import apply_overrides, apply_resources, base_title
+from .pipelines import apply_overrides, apply_resources, resolve_piping_title
 from .rows import Job
 from .state import JobRecord, JobStatus, OK_STATUSES, RunState
 from .submit import WorkflowSubmitter, exponential_backoff
@@ -133,21 +135,24 @@ class Orchestrator:
             return self._fail(rec, ex)
 
     def _process(self, job: Job, rec: JobRecord) -> JobRecord:
-        decision = self._cache.check(job.key)
-        if decision.action == "reuse":
-            cached = as_cached(decision.record, job.index)
-            if cached.leaf_node_id is None:   # an earlier run stopped waiting before it knew
-                cached.leaf_node_id = self._client.get_leaf_node(cached.workflow_id)
-            self._state.update(cached)
-            logger.info(f"job {job.index}: cached (workflow {cached.workflow_id})")
-            return cached
-        resume_id = decision.record.workflow_id if decision.action == "resume" else None
-
         pipeline = self._client.get_pipeline_def(self._cfg.pipeline_name)
         rec.expected_jobs = pipeline.total_pipings
-        memory = self._starting_memory(job.key, pipeline)
+        decision = self._cache.check(job.key, pipeline.total_pipings)
+        if decision.action == "reuse":
+            rec.workflow_id = decision.workflow_id
+            rec.leaf_node_id = self._client.get_leaf_node(rec.workflow_id)
+            logger.info(f"job {job.index}: cached (workflow {rec.workflow_id})")
+            return self._finish(rec, JobStatus.CACHED, "",
+                                f"reused workflow {rec.workflow_id} from an earlier run")
+        resume_id = decision.workflow_id if decision.action == "resume" else None
+        next_attempt = decision.last_attempt + 1   # the row's number for its next workflow
+
+        memory = dict(self._cfg.base_memory_mi)
         notes: list[str] = []
         ordinary_failures = memory_raises = 0
+        if decision.failed_workflow_id is not None:
+            self._learn_from_earlier_failure(pipeline, decision.failed_workflow_id, memory, notes)
+        applied: dict[str, int] = {}   # the memory the workflow being watched was started with
 
         while True:
             rec.attempts += 1
@@ -156,13 +161,16 @@ class Orchestrator:
                 # An earlier run's workflow is still going: keep waiting for it, with a
                 # fresh time budget, instead of starting the same analysis twice.
                 rec.workflow_id, resume_id = resume_id, None
+                applied = {}
                 notes.append(f"resumed workflow {rec.workflow_id} from an earlier run")
                 logger.info(f"job {job.index}: resuming workflow {rec.workflow_id}")
             else:
                 nodes_info = apply_overrides(pipeline.fresh_nodes_info(), job.overrides)
                 apply_resources(nodes_info, memory, pipeline.pipings)
                 rec.workflow_id = self._submitter.submit(
-                    pipeline, self._cfg.previous_id, nodes_info)
+                    pipeline, self._cfg.previous_id, nodes_info, job.key, next_attempt)
+                next_attempt += 1
+                applied = dict(memory)
                 logger.info(f"job {job.index}: workflow {rec.workflow_id} (attempt {rec.attempts})")
             rec.status = JobStatus.RUNNING
             self._state.update(rec)
@@ -189,6 +197,11 @@ class Orchestrator:
                            f"({diagnosis.evidence})")
             logger.warning(f"job {job.index}: {rec.message}")
 
+            ignored = self._memory_not_applied(pipeline, diagnosis, applied)
+            if ignored:
+                return self._finish(rec, JobStatus.FAILED, "MEMORY_NOT_APPLIED",
+                                    f"{rec.message}; {ignored}")
+
             if diagnosis.cause is Cause.OUT_OF_MEMORY:
                 why_not = self._raise_memory(pipeline, diagnosis, memory, memory_raises, notes)
                 if why_not is None:
@@ -205,26 +218,34 @@ class Orchestrator:
             return self._finish(rec, JobStatus.FAILED, rec.error_class, rec.message)
 
     # ------------------------------------------------------------------ memory
-    def _starting_memory(self, key: str, pipeline) -> dict[str, int]:
-        """Static settings, raised to whatever an earlier run of this row ended up needing.
+    def _learn_from_earlier_failure(self, pipeline, workflow_id: int, memory: dict[str, int],
+                                    notes: list[str]) -> None:
+        """A row being run again after a failed workflow starts from what that failure taught.
 
-        What an earlier run needed is clamped to today's ceilings (--maxMemoryMi and the
-        plugin's maximum): they may have been lowered since, and CUBE rejects a workflow
-        asking for more than a plugin allows, which would fail every such row.
+        The failed workflow is diagnosed like any other; when a node ran out of memory its
+        raised memory (from the memory the instance had, within today's ceilings) is where
+        this run starts, instead of failing at the old size again.
         """
-        memory = dict(self._cfg.base_memory_mi)
-        earlier = self._cache.previous(key)
-        if earlier is not None:
-            for title, mi in (earlier.resources or {}).items():
-                info = pipeline.pipings.get(title)
-                cap = self._memory_cap(info.plugin_id) if info is not None else None
-                wanted = int(mi)
-                if cap and wanted > cap:
-                    logger.warning(f"{key}: an earlier run needed {wanted}Mi for {title!r}, "
-                                   f"limited to {cap}Mi")
-                    wanted = cap
-                memory[title] = max(memory.get(title, 0), wanted)
-        return memory
+        diagnosis = self._diagnose(workflow_id)
+        if diagnosis.cause is Cause.OUT_OF_MEMORY:
+            why_not = self._raise_memory(pipeline, diagnosis, memory, 0, notes)
+            if why_not:
+                logger.warning(f"earlier workflow {workflow_id} ran out of memory; {why_not}")
+
+    def _memory_not_applied(self, pipeline, diagnosis: Diagnosis,
+                            applied: dict[str, int]) -> str:
+        """A reason to stop, when CUBE ran a node with less memory than it was asked for.
+
+        CUBE before 6.12.0 accepts ``memory_limit`` in ``nodes_info`` and ignores it. Raising
+        memory would then be reported and never happen, and the row would be run again at
+        the same size until the retries ran out.
+        """
+        title = resolve_piping_title(diagnosis.node_title, pipeline.pipings)
+        asked, got = applied.get(title), diagnosis.memory_limit_mi
+        if asked and got and got < asked:
+            return (f"CUBE ran {title!r} with {got}Mi although {asked}Mi was requested: it "
+                    f"ignores memory_limit in nodes_info (CUBE 6.12.0 or later applies it)")
+        return ""
 
     def _raise_memory(self, pipeline, diagnosis: Diagnosis, memory: dict[str, int],
                       raised_so_far: int, notes: list[str]) -> Optional[str]:
@@ -234,10 +255,10 @@ class Orchestrator:
         When the retry budget is spent the raised value is still stored in ``memory`` (just
         not used): the record keeps it so the next run starts where this one would have gone
         next instead of failing at the same size again."""
-        title = base_title(diagnosis.node_title)   # the first node carries a submission tag
-        info = pipeline.pipings.get(title)
+        title = resolve_piping_title(diagnosis.node_title, pipeline.pipings)  # the first node is tagged
+        info = pipeline.pipings.get(title) if title else None
         if info is None:
-            return f"cannot map failed node {title!r} to a pipeline node"
+            return f"cannot map failed node {diagnosis.node_title!r} to a pipeline node"
         current = memory.get(title) or diagnosis.memory_limit_mi or info.memory_limit_mi
         if not current:
             return f"current memory limit of {title!r} is unknown"

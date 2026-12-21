@@ -203,3 +203,37 @@ def test_a_state_this_client_has_never_heard_of_is_still_counted():
     counters = WorkflowCounters.from_fields({"finished_jobs": 2, "frobnicating_jobs": 1,
                                              "not_a_counter": 9, "errored_jobs": None})
     assert counters.total == 3 and counters.other == 1
+
+
+# ------------------------------------------------ earlier work of a CSV row, found in CUBE
+KEY = "0123456789abcdef"
+
+
+def test_find_row_workflows_lists_the_attempts_of_exactly_this_row_under_our_anchor():
+    c, session = client(FakeResponse(200, collection(
+        {"title": f"PACS-query [orch-{KEY}.a1]", "previous_id": 5, "workflow_id": 11},
+        {"title": f"PACS-query [orch-{KEY}.a3]", "previous_id": 5, "workflow_id": 13},
+        {"title": f"PACS-query [orch-{KEY}.a2]", "previous_id": 6, "workflow_id": 12},   # other anchor
+        {"title": f"PACS-query [orch-{KEY}-1.a1]", "previous_id": 5, "workflow_id": 21},  # identical row
+        {"title": "PACS-query [orch-fedcba9876543210.a7]", "previous_id": 5, "workflow_id": 31},
+        {"title": f"x [orch-{KEY}.a8] [orch-fedcba9876543210.a8]", "previous_id": 5, "workflow_id": 32},
+        {"title": "PACS-query", "previous_id": 5, "workflow_id": 41},                     # not ours
+        {"title": f"PACS-query [orch-{KEY}.a4]", "previous_id": 5, "workflow_id": None},  # no workflow
+        {"title": f"PACS-query [orch-{KEY}.a5]", "previous_id": "http://cube/api/v1/plugins/instances/5/",
+         "workflow_id": "http://cube/api/v1/pipelines/workflows/15/"},
+    )))
+    assert c.find_row_workflows(5, KEY) == {1: 11, 3: 13, 5: 15}
+    url = session.calls[0][1]
+    assert "/plugins/instances/search/" in url and "previous_id=5" in url and "orch-" in url
+
+
+def test_when_one_attempt_has_two_workflows_the_oldest_is_used():
+    c, _ = client(FakeResponse(200, collection(
+        {"title": f"A [orch-{KEY}.a1]", "previous_id": 5, "workflow_id": 30},
+        {"title": f"A [orch-{KEY}.a1]", "previous_id": 5, "workflow_id": 20})))
+    assert c.find_row_workflows(5, KEY) == {1: 20}
+
+
+def test_a_row_with_no_earlier_work_has_no_attempts():
+    c, _ = client(FakeResponse(200, collection()))
+    assert c.find_row_workflows(5, KEY) == {}

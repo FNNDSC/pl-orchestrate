@@ -83,10 +83,16 @@ class RunState:
             return self._records.get(key)
 
     def update(self, record: JobRecord) -> None:
+        """Store a copy of ``record``. The file is rewritten at most every few seconds,
+        except when a workflow id is recorded: that is written at once, since a process
+        killed before the next write would otherwise lose track of a running workflow."""
         with self._lock:
             record.updated_at = utcnow()
+            old = self._records.get(record.key)
             self._records[record.key] = JobRecord.from_dict(record.to_dict())  # private copy
-            if time.monotonic() - self._last_save >= self._save_interval:
+            new_workflow = (record.workflow_id is not None
+                            and (old is None or old.workflow_id != record.workflow_id))
+            if new_workflow or time.monotonic() - self._last_save >= self._save_interval:
                 self._save_locked()
 
     def snapshot(self) -> dict[str, JobRecord]:

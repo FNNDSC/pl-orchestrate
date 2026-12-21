@@ -4,6 +4,7 @@ import threading
 
 from orchestrate.cube_client import PipelineDef, PipingInfo, WorkflowCounters
 from orchestrate.errors import NotFoundError, PermanentError, TransientError
+from orchestrate.pipelines import parse_tag
 
 NODES = [
     {"piping_id": 1, "previous_piping_id": None, "title": "PACS-query",
@@ -103,6 +104,20 @@ class FakeCube:
                     if w["anchor"] == previous_id and w["root_title"] == title
                     and i not in self.deleted}
 
+    def find_row_workflows(self, previous_id, key):
+        """``{attempt: workflow id}`` of the workflows tagged for this row under the anchor."""
+        with self.lock:
+            if self.list_failures:
+                self.list_failures -= 1
+                raise TransientError("list failed")
+            found = {}
+            for wid, w in sorted(self.workflows.items()):
+                tag = parse_tag(w["root_title"])
+                if (w["anchor"] == previous_id and tag and tag[0] == key
+                        and wid not in self.deleted):
+                    found.setdefault(tag[1], wid)
+            return found
+
     def _create(self, previous_id, nodes_info, root_title=None):
         self._next_id += 1
         script = self.workflow_script.pop(0) if self.workflow_script else [done()]
@@ -188,3 +203,25 @@ class FakeSession:
         if isinstance(item, BaseException):
             raise item
         return item
+
+
+def row_key(i=0):
+    """A CSV row key as the plugin makes them (16 hex characters)."""
+    return f"{i:016x}"
+
+
+def earlier_workflow(cube, key, attempt, script, anchor=1, failed=None):
+    """A workflow an earlier run submitted for CSV row ``key``, as CUBE shows it now."""
+    from orchestrate.pipelines import tagged_title
+    saved, saved_failures = cube.workflow_script, cube.failure_script
+    cube.workflow_script = [script]
+    cube.failure_script = [failed] if failed is not None else []
+    try:
+        return cube._create(anchor, [], root_title=tagged_title("PACS-query", key, attempt))
+    finally:
+        cube.workflow_script, cube.failure_script = saved, saved_failures
+
+
+def titles(cube):
+    """Instance title of the first node of every workflow, by workflow id."""
+    return {wid: w["root_title"] for wid, w in sorted(cube.workflows.items())}

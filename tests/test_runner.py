@@ -2,28 +2,28 @@ import json
 
 import pytest
 
-from orchestrate.cache import ResultCache, load_previous
+from orchestrate.cache import ResultCache
 from orchestrate.errors import PermanentError
-from orchestrate.pipelines import apply_overrides
+from orchestrate.pipelines import apply_overrides, parse_tag
 from orchestrate.rows import Job, find_csvs, load_jobs, read_rows
 from orchestrate.runner import Orchestrator, RunnerConfig
 from orchestrate.state import JobRecord, JobStatus, RunState, load_records, write_results_csv
 
-from .fakes import NODES, FakeClock, FakeCube, done, errored, running
+from .fakes import (NODES, FakeClock, FakeCube, done, earlier_workflow, errored, row_key,
+                    running, titles)
 
 
 def jobs(n=1):
-    return [Job(key=f"k{i}", index=i, label=f"row {i}",
+    return [Job(key=row_key(i), index=i, label=f"row {i}",
                 overrides={"PACS-query": {"PACSdirective": f"row-{i}"}}) for i in range(n)]
 
 
-def make(cube, previous=None, tmp_path=None, **cfg):
+def make(cube, tmp_path=None, **cfg):
     clock = FakeClock()
     config = RunnerConfig(pipeline_name="good-pipeline", previous_id=1, max_threads=1,
                           backoff_base=1, poll_interval=5, **cfg)
-    state = RunState(tmp_path / "run_state.json" if tmp_path else None, records=previous,
-                     save_interval=0)
-    cache = ResultCache(previous or {}, cube)
+    state = RunState(tmp_path / "run_state.json" if tmp_path else None, save_interval=0)
+    cache = ResultCache(cube, 1)
     orch = Orchestrator(cube, config, state, cache, sleep=clock.sleep,
                         clock=clock.monotonic, jitter=lambda d: d)
     return orch, state
@@ -125,69 +125,126 @@ def test_parallel_run_still_submits_serially_and_completes():
 
 
 # --------------------------------------------------------------------- cache
-def ok_record(cube, key="k0"):
-    wid = cube._create(1, [])
-    return JobRecord(key=key, index=0, status=JobStatus.SUCCEEDED, workflow_id=wid,
-                     leaf_node_id=wid * 10, expected_jobs=3)
+def attempts_of(cube, key):
+    return sorted(parse_tag(t)[1] for t in titles(cube).values() if parse_tag(t)
+                  and parse_tag(t)[0] == key)
 
 
-def test_previous_success_is_reused_without_submitting():
+def test_a_row_finished_in_an_earlier_run_is_reused_without_submitting():
     cube = FakeCube()
-    prev = {"k0": ok_record(cube)}
-    orch, _ = make(cube, previous=prev)
-    rec = orch.run(jobs()).records[0]
-    assert rec.status is JobStatus.CACHED and rec.workflow_id == prev["k0"].workflow_id
-    assert cube.posts == 0 and cube.pipeline_lookups == 0
+    wid = earlier_workflow(cube, row_key(), 1, [done()])
+    rec = make(cube)[0].run(jobs()).records[0]
+    assert rec.status is JobStatus.CACHED and rec.workflow_id == wid
+    assert rec.leaf_node_id == wid * 10 and cube.posts == 0
 
 
-def test_cache_is_not_trusted_if_the_workflow_was_deleted():
+def test_the_workflows_of_other_rows_and_other_anchors_are_not_this_rows_work():
     cube = FakeCube()
-    prev = {"k0": ok_record(cube)}
-    cube.deleted.add(prev["k0"].workflow_id)
-    orch, _ = make(cube, previous=prev)
-    assert orch.run(jobs()).records[0].status is JobStatus.SUCCEEDED and cube.posts == 1
+    earlier_workflow(cube, row_key(1), 1, [done()])               # another row
+    earlier_workflow(cube, row_key(0), 1, [done()], anchor=2)     # another data node
+    rec = make(cube)[0].run(jobs()).records[0]
+    assert rec.status is JobStatus.SUCCEEDED and cube.posts == 1
 
 
-def test_cache_is_not_trusted_if_nodes_were_deleted():
+def test_a_deleted_workflow_is_not_trusted_and_the_row_runs_again_as_the_next_attempt():
     cube = FakeCube()
-    prev = {"k0": ok_record(cube)}
-    cube.workflows[prev["k0"].workflow_id]["script"] = [running(1, total=1)]
-    orch, _ = make(cube, previous=prev)
-    assert orch.run(jobs()).records[0].status is JobStatus.SUCCEEDED and cube.posts == 1
+    wid = earlier_workflow(cube, row_key(), 1, [done()])
+    cube.deleted.add(wid)
+    rec = make(cube)[0].run(jobs()).records[0]
+    assert rec.status is JobStatus.SUCCEEDED and cube.posts == 1
 
 
-def test_failed_previous_records_are_rerun_but_successes_are_kept():
+def test_a_workflow_that_lost_nodes_is_not_trusted():
     cube = FakeCube()
-    prev = {"k0": ok_record(cube, "k0"),
-            "k1": JobRecord(key="k1", status=JobStatus.FAILED, workflow_id=1)}
-    orch, _ = make(cube, previous=prev)
-    summary = orch.run(jobs(2))
+    earlier_workflow(cube, row_key(), 1, [running(1, total=1)])
+    rec = make(cube)[0].run(jobs()).records[0]
+    assert rec.status is JobStatus.SUCCEEDED and cube.posts == 1 and rec.attempts == 1
+
+
+def test_failed_rows_run_again_and_finished_ones_are_kept():
+    cube = FakeCube()
+    earlier_workflow(cube, row_key(0), 1, [done()])
+    earlier_workflow(cube, row_key(1), 1, [errored()])
+    summary = make(cube)[0].run(jobs(2))
     assert status(summary) == [JobStatus.CACHED, JobStatus.SUCCEEDED] and cube.posts == 1
 
 
-def test_force_rerun_bypasses_the_cache():
+def test_every_workflow_of_a_row_gets_the_next_attempt_number_in_any_run():
     cube = FakeCube()
-    prev = {"k0": ok_record(cube)}
-    orch, _ = make(cube, previous=prev)
+    earlier_workflow(cube, row_key(), 1, [errored()])
+    earlier_workflow(cube, row_key(), 2, [errored()])
+    make(cube)[0].run(jobs())
+    assert attempts_of(cube, row_key()) == [1, 2, 3]
+
+
+def test_the_newest_attempt_decides():
+    cube = FakeCube()
+    earlier_workflow(cube, row_key(), 1, [done()])       # an older success
+    earlier_workflow(cube, row_key(), 2, [errored()])    # the newest failed
+    rec = make(cube)[0].run(jobs()).records[0]
+    assert rec.status is JobStatus.SUCCEEDED and cube.posts == 1
+
+
+def test_force_rerun_submits_even_when_a_workflow_finished_with_a_new_attempt_number():
+    cube = FakeCube()
+    earlier_workflow(cube, row_key(), 1, [done()])
+    orch, _ = make(cube)
     orch._cache.enabled = False
     assert orch.run(jobs()).records[0].status is JobStatus.SUCCEEDED and cube.posts == 1
+    assert attempts_of(cube, row_key()) == [1, 2]
 
 
-def test_manifest_roundtrip_through_a_child_run(tmp_path):
+def test_a_second_run_on_the_same_data_node_finds_the_first_runs_work():
+    cube = FakeCube(workflow_script=[[errored()], [done()]])
+    make(cube, max_workflow_attempts=1)[0].run(jobs(2))       # row 0 fails, row 1 succeeds
+    assert cube.posts == 2
+    second = make(cube)[0].run(jobs(2))
+    assert status(second) == [JobStatus.SUCCEEDED, JobStatus.CACHED] and cube.posts == 3
+    assert attempts_of(cube, row_key(0)) == [1, 2]
+
+
+def test_a_run_attached_to_another_node_does_not_see_earlier_work_and_starts_again():
+    """A re-run as a child of the earlier orchestrate node is not the documented way: CUBE
+    cancels such a child after a failure. Attached anywhere else, earlier work is not found."""
     cube = FakeCube()
-    first, state = make(cube, tmp_path=tmp_path / "parent" / "_orchestrate")
-    first.run(jobs(2))
-    previous = load_previous(tmp_path / "parent")
-    assert set(previous) == {"k0", "k1"}
-    second, _ = make(cube, previous=previous)
-    assert status(second.run(jobs(2))) == [JobStatus.CACHED] * 2 and cube.posts == 2
+    make(cube)[0].run(jobs())
+    config = make(cube)[0]
+    config._cfg.previous_id = 99
+    config._cache._previous_id = 99
+    assert config.run(jobs()).records[0].status is JobStatus.SUCCEEDED and cube.posts == 2
 
 
-def test_corrupt_manifest_is_ignored(tmp_path):
-    bad = tmp_path / "in" / "_orchestrate"
-    bad.mkdir(parents=True)
-    (bad / "run_state.json").write_text("{not json")
-    assert load_previous(tmp_path / "in") == {}
+def test_manifest_records_the_run_but_is_not_how_earlier_work_is_found(tmp_path):
+    cube = FakeCube()
+    orch, _ = make(cube, tmp_path=tmp_path / "_orchestrate")
+    orch.run(jobs(2))
+    assert set(load_records(tmp_path / "_orchestrate" / "run_state.json")) == {row_key(0), row_key(1)}
+    assert status(make(cube)[0].run(jobs(2))) == [JobStatus.CACHED] * 2     # no manifest given
+
+
+def test_a_corrupt_manifest_is_ignored(tmp_path):
+    bad = tmp_path / "run_state.json"
+    bad.write_text("{not json")
+    assert load_records(bad) == {}
+
+
+def test_the_manifest_is_written_the_moment_a_workflow_id_is_recorded(tmp_path):
+    """Rows submitted together used to reach disk only once every 2 seconds; a process
+    killed in between lost track of running workflows."""
+    path = tmp_path / "run_state.json"
+    state = RunState(path, save_interval=3600)
+    state.update(JobRecord(key="a", index=0))                           # first write
+    for i, wid in enumerate((11, 12, 13), start=1):
+        state.update(JobRecord(key=f"k{i}", index=i, status=JobStatus.RUNNING, workflow_id=wid))
+        assert {r.workflow_id for r in load_records(path).values()} >= set(range(11, 11 + i))
+
+
+def test_other_updates_stay_throttled(tmp_path):
+    path = tmp_path / "run_state.json"
+    state = RunState(path, save_interval=3600)
+    state.update(JobRecord(key="a", index=0, workflow_id=5))
+    state.update(JobRecord(key="a", index=0, workflow_id=5, message="progress"))
+    assert load_records(path)["a"].message == ""        # not rewritten for a plain update
 
 
 def test_results_csv(tmp_path):
@@ -333,80 +390,65 @@ def test_a_search_target_must_name_a_piping_and_a_parameter(tmp_path, bad):
 
 
 # ------------------------------------------------- re-runs resume what is still running
-def old_record(cube, status, script, key="k0", **kw):
-    """A record an earlier run left behind, pointing at a workflow in this state."""
-    cube.workflow_script = [script]
-    wid = cube._create(1, [])
-    return JobRecord(key=key, index=0, status=status, workflow_id=wid, expected_jobs=3, **kw)
-
-
-@pytest.mark.parametrize("status", [JobStatus.TIMED_OUT, JobStatus.RUNNING, JobStatus.FAILED])
-def test_a_workflow_that_is_still_running_is_resumed_not_submitted_again(status):
-    """The orchestrator stopped waiting (timeout), was killed (RUNNING) or gave up after
-    poll errors (FAILED), but the workflow itself is fine. Posting another would repeat
-    the PACS retrieve and write results into the same feed twice."""
+@pytest.mark.parametrize("script", [[running(1), running(2), done()], [running(1), done()]])
+def test_a_workflow_that_is_still_running_is_resumed_not_submitted_again(script):
+    """The earlier run timed out, was killed or lost contact, but the workflow itself is
+    fine. Posting another would repeat the PACS retrieve and write results twice."""
     cube = FakeCube()
-    prev = {"k0": old_record(cube, status, [running(1), running(2), done()])}
-    orch, _ = make(cube, previous=prev)
-    rec = orch.run(jobs()).records[0]
+    wid = earlier_workflow(cube, row_key(), 1, script)
+    cube.workflows[wid]["script"] = [running(1)] + script       # still running when looked at
+    rec = make(cube)[0].run(jobs()).records[0]
     assert cube.posts == 0 and len(cube.workflows) == 1
-    assert rec.status is JobStatus.SUCCEEDED and rec.workflow_id == prev["k0"].workflow_id
-    assert "resumed workflow" in rec.message and rec.leaf_node_id == rec.workflow_id * 10
+    assert rec.status is JobStatus.SUCCEEDED and rec.workflow_id == wid
+    assert "resumed workflow" in rec.message and rec.leaf_node_id == wid * 10
 
 
 def test_a_resumed_workflow_gets_a_fresh_time_budget_and_can_time_out_again():
     cube = FakeCube()
-    prev = {"k0": old_record(cube, JobStatus.TIMED_OUT, [running(1)])}
-    orch, _ = make(cube, previous=prev, timeout=30)
-    rec = orch.run(jobs()).records[0]
-    assert rec.status is JobStatus.TIMED_OUT and cube.posts == 0
+    wid = earlier_workflow(cube, row_key(), 1, [running(1)])
+    rec = make(cube, timeout=30)[0].run(jobs()).records[0]
+    assert rec.status is JobStatus.TIMED_OUT and cube.posts == 0 and rec.workflow_id == wid
 
 
-def test_a_resumed_workflow_that_then_fails_is_diagnosed_and_recovered_as_usual():
+def test_a_resumed_workflow_that_then_fails_is_recovered_as_the_next_attempt():
     cube = FakeCube()
-    prev = {"k0": old_record(cube, JobStatus.TIMED_OUT, [running(1), errored()])}
+    earlier_workflow(cube, row_key(), 1, [running(1), errored()])
     cube.workflow_script = [[done()]]
-    orch, _ = make(cube, previous=prev, max_workflow_attempts=2)
-    rec = orch.run(jobs()).records[0]
+    rec = make(cube, max_workflow_attempts=2)[0].run(jobs()).records[0]
     assert rec.status is JobStatus.SUCCEEDED and cube.posts == 1 and rec.attempts == 2
+    assert attempts_of(cube, row_key()) == [1, 2]
 
 
-def test_a_timed_out_workflow_that_has_since_finished_is_reused():
+def test_a_row_the_earlier_run_gave_up_on_but_that_finished_since_is_reused():
     cube = FakeCube()
-    prev = {"k0": old_record(cube, JobStatus.TIMED_OUT, [done()])}
-    orch, _ = make(cube, previous=prev)
-    rec = orch.run(jobs()).records[0]
+    earlier_workflow(cube, row_key(), 1, [done()])       # e.g. the run had timed out waiting
+    rec = make(cube)[0].run(jobs()).records[0]
     assert rec.status is JobStatus.CACHED and cube.posts == 0
-    assert rec.leaf_node_id == rec.workflow_id * 10      # the earlier run never learned it
 
 
 @pytest.mark.parametrize("script", [[errored()], [running(1, total=1)]], ids=["failed", "nodes-deleted"])
 def test_a_workflow_that_failed_or_lost_nodes_is_submitted_again(script):
     cube = FakeCube()
-    prev = {"k0": old_record(cube, JobStatus.TIMED_OUT, script)}
+    wid = earlier_workflow(cube, row_key(), 1, script)
     cube.workflow_script = [[done()]]
-    orch, _ = make(cube, previous=prev)
-    rec = orch.run(jobs()).records[0]
-    assert rec.status is JobStatus.SUCCEEDED and cube.posts == 1
-    assert rec.workflow_id != prev["k0"].workflow_id
+    rec = make(cube)[0].run(jobs()).records[0]
+    assert rec.status is JobStatus.SUCCEEDED and cube.posts == 1 and rec.workflow_id != wid
     assert rec.attempts == 1 and "resumed" not in rec.message   # never waited on the old one
 
 
-def test_force_rerun_still_submits_even_when_a_workflow_is_running():
+def test_a_transient_error_while_reading_the_old_workflow_does_not_resubmit():
     cube = FakeCube()
-    prev = {"k0": old_record(cube, JobStatus.RUNNING, [running(1)])}
-    cube.workflow_script = [[done()]]
-    orch, _ = make(cube, previous=prev)
-    orch._cache.enabled = False
-    assert orch.run(jobs()).records[0].status is JobStatus.SUCCEEDED and cube.posts == 1
-
-
-def test_a_transient_error_while_checking_the_old_workflow_does_not_resubmit():
-    cube = FakeCube()
-    prev = {"k0": old_record(cube, JobStatus.TIMED_OUT, [running(1)])}
+    earlier_workflow(cube, row_key(), 1, [running(1)])
     cube.poll_failures = 99
-    orch, _ = make(cube, previous=prev)
-    rec = orch.run(jobs()).records[0]
+    rec = make(cube)[0].run(jobs()).records[0]
+    assert rec.status is JobStatus.FAILED and cube.posts == 0
+
+
+def test_a_transient_error_while_listing_earlier_work_does_not_resubmit():
+    cube = FakeCube()
+    earlier_workflow(cube, row_key(), 1, [running(1)])
+    cube.list_failures = 99
+    rec = make(cube)[0].run(jobs()).records[0]
     assert rec.status is JobStatus.FAILED and cube.posts == 0
 
 
@@ -439,11 +481,10 @@ def test_rerunning_with_the_search_option_that_was_forgotten_is_not_reported_as_
     cube = FakeCube()
     first = load_jobs([write_csv(tmp_path)], {}, {"pipeline": "p"})
     orch, _ = make(cube)
-    summary = orch.run(first)
-    prev = {r.key: r for r in summary.records}
+    orch.run(first)
     second = load_jobs([write_csv(tmp_path)], {}, {"pipeline": "p"},
                        search_param="PACS-query.PACSdirective")
-    orch2, _ = make(cube, previous=prev)
+    orch2, _ = make(cube)
     rec = orch2.run(second).records[0]
     assert rec.status is JobStatus.SUCCEEDED and cube.posts == 2
 

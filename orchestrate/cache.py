@@ -1,97 +1,70 @@
-"""Result cache: skip jobs whose previous run still holds up.
+"""What to do about a CSV row an earlier run already submitted.
 
-Two layers:
+The answer is read from CUBE, not from files carried between runs. Every workflow this plugin
+submits has a first node titled ``<piping title> [orch-<row key>.a<attempt>]``, so the
+attempts that exist for a row can be listed under the data node the plugin is attached to.
+That is also what makes a re-run possible after a failure: CUBE cancels every child of a
+node that finished with an error, so a re-run cannot be a child of the failed run; it is a
+new orchestrate node on the same data node, and finds the earlier work here.
 
-1. In-process: ``CubeClient.get_pipeline_def`` memoises the pipeline definition, so it is
-   fetched once per run instead of three GETs per CSV row.
-2. Across runs: previous ``run_state.json`` manifests found in the input directory.
-   A manifest entry is never trusted on its own: users can delete nodes in ChRIS and slow
-   workflows finish after the plugin stopped waiting. The workflow is read, and a row is
-   reused, resumed or run again according to what CUBE reports now (see ``check``).
+For the newest attempt of a row, CUBE is asked how the workflow stands now:
+
+* finished and intact -> ``reuse``: nothing to run (also if the earlier run had stopped waiting);
+* still running       -> ``resume``: keep waiting for that workflow, since a second one would
+  repeat the PACS retrieve and write results into the same feed;
+* failed, cancelled, partly deleted or gone -> ``run``: the next attempt, which starts from the
+  memory the failed workflow's nodes had.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
 from loguru import logger
 
 from .errors import NotFoundError
-from .state import JobRecord, JobStatus, load_records
 
 WORK_DIR_NAME = "_orchestrate"
 MANIFEST_NAME = "run_state.json"
 
 
-def load_previous(inputdir: Path) -> dict[str, JobRecord]:
-    """Merge every manifest under ``inputdir``; the newest record per key wins."""
-    merged: dict[str, JobRecord] = {}
-    for path in sorted(inputdir.glob(f"**/{WORK_DIR_NAME}/{MANIFEST_NAME}")):
-        for key, rec in load_records(path).items():
-            if key not in merged or rec.updated_at >= merged[key].updated_at:
-                merged[key] = rec
-    return merged
+@dataclass
+class CacheDecision:
+    action: str                          # "reuse" | "resume" | "run"
+    last_attempt: int = 0                # the row's newest attempt number so far (0: none)
+    workflow_id: Optional[int] = None    # the workflow to reuse or resume
+    failed_workflow_id: Optional[int] = None   # the earlier workflow that failed, for "run"
 
 
 class ResultCache:
-    def __init__(self, previous: dict[str, JobRecord], client, enabled: bool = True):
-        self._previous = previous
+    def __init__(self, client, previous_id: int, enabled: bool = True):
         self._client = client
+        self._previous_id = previous_id
         self.enabled = enabled
 
-    def previous(self, key: str) -> Optional[JobRecord]:
-        """The earlier record for this row whatever its status (used to remember the memory
-        a failed row needed), or None."""
-        return self._previous.get(key)
-
-    def check(self, key: str) -> "CacheDecision":
-        """What to do about a row an earlier run already submitted.
-
-        Whatever the earlier record says (succeeded, timed out, left running because the
-        orchestrator was killed, failed after poll errors), the workflow it points to is
-        read once and the answer comes from what CUBE reports now:
-
-        * finished and intact  -> ``reuse``: nothing to run;
-        * still running        -> ``resume``: keep waiting for that workflow (a second one
-          would repeat the PACS retrieve and write into the same feed);
-        * failed, cancelled, partly deleted or gone -> ``run``: submit again.
-
-        A transient error while reading propagates: resubmitting a workflow that may be
-        fine because of a network blip would be worse than failing the row as retryable.
-        """
-        if not self.enabled:
+    def check(self, key: str, expected_jobs: int) -> CacheDecision:
+        """Decide for one row. A transient error while reading propagates: resubmitting a
+        workflow that may be fine because of a network blip would be worse than failing the
+        row as retryable."""
+        attempts = self._client.find_row_workflows(self._previous_id, key)
+        if not attempts:
             return CacheDecision("run")
-        rec = self._previous.get(key)
-        if rec is None or rec.workflow_id is None:
-            return CacheDecision("run")
+        last = max(attempts)
+        wid = attempts[last]
+        if not self.enabled:   # --forceRerun: new attempt, whatever is there (numbers stay unique)
+            return CacheDecision("run", last_attempt=last)
         try:
-            counters = self._client.get_workflow_counters(rec.workflow_id)
+            counters = self._client.get_workflow_counters(wid)
         except NotFoundError:
-            logger.info(f"{key}: workflow {rec.workflow_id} no longer exists; running again")
-            return CacheDecision("run")
-        expected = rec.expected_jobs or 1
-        if counters.failed or counters.total < expected:
-            logger.info(f"{key}: workflow {rec.workflow_id} failed or lost nodes; running again")
-            return CacheDecision("run")
-        if counters.finished >= expected:
-            return CacheDecision("reuse", rec)
-        return CacheDecision("resume", rec)
-
-
-@dataclass
-class CacheDecision:
-    action: str                      # "reuse" | "resume" | "run"
-    record: Optional[JobRecord] = None
-
-
-def as_cached(rec: JobRecord, index: int) -> JobRecord:
-    """Copy a previous record into the current run, marked CACHED."""
-    out = JobRecord.from_dict(rec.to_dict())
-    out.index = index
-    out.status = JobStatus.CACHED
-    out.attempts = 0
-    out.error_class = ""
-    out.message = f"reused workflow {rec.workflow_id} from an earlier run"
-    return out
+            logger.info(f"{key}: workflow {wid} no longer exists; running again")
+            return CacheDecision("run", last_attempt=last)
+        if counters.failed:
+            logger.info(f"{key}: workflow {wid} failed; running again")
+            return CacheDecision("run", last_attempt=last, failed_workflow_id=wid)
+        if counters.total < expected_jobs:
+            logger.info(f"{key}: workflow {wid} lost nodes; running again")
+            return CacheDecision("run", last_attempt=last)
+        if counters.finished >= expected_jobs:
+            return CacheDecision("reuse", last_attempt=last, workflow_id=wid)
+        return CacheDecision("resume", last_attempt=last, workflow_id=wid)

@@ -4,14 +4,18 @@ Why this exists: scheduling a workflow is a POST. If it times out, the server ma
 not have created the workflow. Blindly re-POSTing can start the same (expensive) PACS
 retrieval twice; giving up loses a row that may actually be running.
 
-Approach: every submission gives the first node of its workflow an instance title that is
-unique to it (``<piping title> [orch-1a2b3c4d]``). After a transient failure the submitter
+Approach: the first node of every workflow gets a title that names its CSV row and attempt
+(``<piping title> [orch-<row key>.a<attempt>]``). Before a POST is repeated, the submitter
 searches for plugin instances under its own anchor with exactly that title. If one exists,
 the timed-out POST did land and its workflow is adopted instead of posting again.
 
-The search is by title, under our anchor, so a workflow made by another user, another
-feed or another run of this plugin can never be mistaken for ours. Nothing has to be
-serialised: submissions for different rows are independent.
+The search is by title, under our anchor, so a workflow made by another user, another feed
+or another row can never be mistaken for ours. Nothing has to be serialised.
+
+The search is repeated right before each new POST, after the backoff, not only straight
+after the failure: a gateway that timed out can still create the workflow a few seconds
+later. A POST that lands later than the last search can still leave a duplicate; the
+window is the time between that search and the POST.
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ from loguru import logger
 
 from .cube_client import PipelineDef
 from .errors import TransientError
-from .pipelines import new_tag, tag_first_node
+from .pipelines import tag_first_node
 
 
 def exponential_backoff(base: float, cap: float, jitter: Callable[[float], float]):
@@ -40,27 +44,32 @@ class WorkflowSubmitter:
         self._backoff = backoff
         self._sleep = sleep
 
-    def submit(self, pipeline: PipelineDef, previous_id: int, nodes_info: list) -> int:
-        tag = new_tag()
-        nodes, title = tag_first_node(nodes_info, pipeline.pipings, tag)
+    def submit(self, pipeline: PipelineDef, previous_id: int, nodes_info: list,
+               key: str, attempt: int) -> int:
+        """Schedule one workflow for CSV row ``key``; ``attempt`` is 1 for the row's first
+        workflow and grows with every workflow submitted for it, in any run."""
+        nodes, title = tag_first_node(nodes_info, pipeline.pipings, key, attempt)
         last: Exception | None = None
-        for attempt in range(1, self._max_attempts + 1):
-            try:
-                return self._client.post_workflow(pipeline.id, previous_id, nodes, tag)
-            except TransientError as ex:
-                last = ex
-                logger.warning(f"submit attempt {attempt}/{self._max_attempts} failed: {ex}")
-                adopted = self._adopt(previous_id, title)
+        for post in range(1, self._max_attempts + 1):
+            if post > 1:
+                self._sleep(self._backoff(post - 1))
+                adopted = self._adopt(previous_id, title)   # it may have landed meanwhile
                 if adopted is not None:
                     return adopted
-                if attempt < self._max_attempts:
-                    self._sleep(self._backoff(attempt))
+            try:
+                return self._client.post_workflow(pipeline.id, previous_id, nodes, title)
+            except TransientError as ex:
+                last = ex
+                logger.warning(f"submit attempt {post}/{self._max_attempts} failed: {ex}")
+        adopted = self._adopt(previous_id, title)
+        if adopted is not None:
+            return adopted
         raise TransientError(
             f"could not schedule workflow after {self._max_attempts} attempts: {last}"
         ) from last
 
     def _adopt(self, previous_id: int, title: str):
-        """Return the id of the workflow our failed POST created server-side, if any.
+        """Return the id of the workflow a failed POST created server-side, if any.
 
         If the search itself fails the exception propagates: re-POSTing without knowing
         whether the first attempt landed is exactly the duplicate we are avoiding.

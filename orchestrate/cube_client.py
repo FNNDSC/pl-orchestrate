@@ -28,7 +28,7 @@ from tenacity import (
 
 from .errors import NotFoundError, PermanentError, TransientError
 from .memory import to_mi
-from .pipelines import compute_nodes_info
+from .pipelines import compute_nodes_info, parse_tag
 
 TRANSIENT_STATUS = {408, 425, 429}
 FAILED_INSTANCE_STATUSES = {"finishedWithError", "cancelled"}
@@ -256,6 +256,25 @@ class CubeClient:
             if wid is not None:
                 ids.add(wid)
         return ids
+
+    def find_row_workflows(self, previous_id: int, key: str) -> dict[int, int]:
+        """``{attempt: workflow id}`` of every workflow this plugin submitted for the CSV
+        row ``key`` under ``previous_id``, found by the title of its first node.
+
+        CUBE's title filter matches substrings, so each hit is parsed and compared exactly.
+        If an attempt has more than one workflow (a POST that landed late), the oldest wins.
+        """
+        query = urlencode({"previous_id": previous_id, "title": f"[orch-{key}.a", "limit": 1000})
+        found: dict[int, int] = {}
+        for item in self.get_items(f"/plugins/instances/search/?{query}"):
+            f = flatten(item)
+            tag = parse_tag(f.get("title") or "")
+            wid = _to_id(f.get("workflow_id"))
+            if (tag is None or tag[0] != key or wid is None
+                    or _to_id(f.get("previous_id")) != int(previous_id)):
+                continue
+            found[tag[1]] = min(wid, found.get(tag[1], wid))
+        return found
 
     def post_workflow(self, pipeline_id: int, previous_id: int, nodes_info: list,
                       title: str = "") -> int:
